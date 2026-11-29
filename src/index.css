@@ -1,0 +1,295 @@
+@import "tailwindcss";
+@import "katex/dist/katex.min.css";
+
+:root {
+  --c2g-bg: #0c0e14;
+  --c2g-surface: #141720;
+  --c2g-elevated: #1b1f2c;
+  --c2g-border: rgba(255, 255, 255, 0.085);
+  --c2g-border-strong: rgba(255, 255, 255, 0.14);
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    font-family: "Segoe UI Variable Text", "Segoe UI Variable", "Segoe UI", "Microsoft JhengHei UI", system-ui, -apple-system, sans-serif;
+    color: #eef2f8;
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+}
+
+/* Aurora Gradient Shimmer */
+@keyframes c2g-shimmer {
+  0% {
+    background-position: 0% 50%;
+  }
+  50% {
+    background-position: 100% 50%;
+  }
+  100% {
+    background-position: 0% 50%;
+  }
+}
+
+/* Activation edge glow pulse */
+@keyframes c2g-screen-pulse {
+  0% {
+    opacity: 0;
+    box-shadow:
+      inset 0 0 0 0 rgba(66, 133, 244, 0),
+      inset 0 0 0 0 rgba(155, 114, 203, 0);
+  }
+  28% {
+    opacity: 1;
+    box-shadow:
+      inset 0 0 42px 6px rgba(66, 133, 244, 0.55),
+      inset 0 0 96px 14px rgba(155, 114, 203, 0.32);
+  }
+  100% {
+    opacity: 0;
+    box-shadow:
+      inset 0 0 18px 2px rgba(66, 133, 244, 0),
+      inset 0 0 40px 4px rgba(155, 114, 203, 0);
+  }
+}
+
+@keyframes c2g-pop-in {
+  0% {
+    opacity: 0;
+    transform: translateY(6px) scale(0.97);
+  }
+  100% {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes c2g-hud-drop {
+  0% {
+    opacity: 0;
+    transform: translate(-50%, -10px) scale(0.96);
+  }
+  100% {
+    opacity: 1;
+    transform: translateX(-50%);
+  }
+}
+
+.c2g-screen-pulse {
+  animation: c2g-screen-pulse 480ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.c2g-pop-in {
+  animation: c2g-pop-in 170ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.c2g-hud-drop {
+  animation: c2g-hud-drop 200ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.c2g-glow-border {
+  background: linear-gradient(
+    120deg,
+    #4285f4,
+    #5ec4e8,
+    #9b72cb,
+    #d96570,
+    #4285f4
+  );
+  background-size: 280% 280%;
+  animation: c2g-shimmer 3.6s ease infinite;
+}
+
+.c2g-aurora-btn {
+  background: linear-gradient(115deg, #3b82f6 0%, #6366f1 52%, #a855f7 100%);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.22),
+    0 4px 16px -2px rgba(79, 70, 229, 0.42);
+}
+.c2g-aurora-btn:hover {
+  filter: brightness(1.08);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.28),
+    0 6px 20px -2px rgba(99, 102, 241, 0.55);
+}
+
+.c2g-glass-card {
+  background: rgba(16, 19, 28, 0.92);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.06),
+    0 18px 48px rgba(0, 0, 0, 0.62);
+}
+
+.c2g-panel-shell {
+  background:
+    radial-gradient(ellipse 85% 32% at 50% -6%, rgba(66, 133, 244, 0.16), transparent 68%),
+    radial-gradient(ellipse 60% 25% at 88% 0%, rgba(155, 114, 203, 0.12), transparent 65%),
+    rgba(12, 14, 20, 0.96);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.07),
+    0 24px 64px rgba(0, 0, 0, 0.65);
+}
+
+.c2g-pulse-ring {
+  box-shadow:
+    0 0 0 1.5px rgba(255, 255, 255, 0.28),
+    -10px -8px 28px -2px rgba(66, 133, 244, 0.62),
+    10px -8px 28px -2px rgba(251, 188, 5, 0.56),
+    10px 10px 28px -2px rgba(52, 168, 83, 0.58),
+    -10px 10px 28px -2px rgba(234, 67, 53, 0.58);
+}
+
+@keyframes c2g-lens-scan {
+  0% {
+    transform: translateY(-100%);
+    opacity: 0;
+  }
+  20% {
+    opacity: 0.9;
+  }
+  80% {
+    opacity: 0.9;
+  }
+  100% {
+    transform: translateY(220%);
+    opacity: 0;
+  }
+}
+
+@keyframes c2g-ar-reveal {
+  0% {
+    opacity: 0;
+  }
+  100% {
+    opacity: 1;
+  }
+}
+
+.c2g-ar-block {
+  font-family: "Segoe UI Variable Text", "Microsoft JhengHei UI", "PingFang TC", system-ui, sans-serif;
+  animation: c2g-ar-reveal 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  -webkit-font-smoothing: antialiased;
+}
+
+.c2g-lens-scan {
+  background: linear-gradient(
+    180deg,
+    transparent 0%,
+    rgba(66, 133, 244, 0.14) 45%,
+    rgba(138, 180, 248, 0.34) 50%,
+    rgba(155, 114, 203, 0.14) 55%,
+    transparent 100%
+  );
+  animation: c2g-lens-scan 1.5s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+/* Custom sleek dark scrollbar */
+::-webkit-scrollbar {
+  width: 5px;
+  height: 5px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.2);
+  border-radius: 999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(148, 163, 184, 0.38);
+}
+
+/* Editorial Markdown & KaTeX refinements */
+.c2g-md {
+  color: #e6ebf5;
+  line-height: 1.7;
+}
+.c2g-md p {
+  margin: 0.45rem 0;
+}
+.c2g-md p:first-child {
+  margin-top: 0;
+}
+.c2g-md p:last-child {
+  margin-bottom: 0;
+}
+.c2g-md strong {
+  color: #f8fafc;
+  font-weight: 600;
+}
+.c2g-md ul,
+.c2g-md ol {
+  margin: 0.45rem 0;
+  padding-left: 1.35rem;
+}
+.c2g-md ul {
+  list-style-type: disc;
+}
+.c2g-md ol {
+  list-style-type: decimal;
+}
+.c2g-md li {
+  margin: 0.22rem 0;
+}
+.c2g-md h1,
+.c2g-md h2,
+.c2g-md h3 {
+  font-weight: 600;
+  color: #f8fafc;
+  letter-spacing: -0.01em;
+  margin-top: 0.9rem;
+  margin-bottom: 0.35rem;
+}
+.c2g-md h1 {
+  font-size: 1.12rem;
+}
+.c2g-md h2 {
+  font-size: 1.02rem;
+}
+.c2g-md h3 {
+  font-size: 0.94rem;
+}
+.c2g-md blockquote {
+  border-left: 2.5px solid #60a5fa;
+  background: rgba(59, 130, 246, 0.06);
+  padding: 0.45rem 0.75rem;
+  border-radius: 0 8px 8px 0;
+  color: #cbd5e1;
+  margin: 0.55rem 0;
+}
+.c2g-md table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 0.55rem 0;
+  font-size: 0.82rem;
+  border-radius: 8px;
+  overflow: hidden;
+}
+.c2g-md th,
+.c2g-md td {
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  padding: 0.38rem 0.6rem;
+  text-align: left;
+}
+.c2g-md th {
+  background: rgba(255, 255, 255, 0.05);
+  color: #f1f5f9;
+  font-weight: 600;
+}
+.c2g-md .katex-display {
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding: 0.45rem 0.25rem;
+  margin: 0.55rem 0;
+}
