@@ -1,6 +1,6 @@
 [package]
 name = "circle-to-gemini"
-version = "1.0.0"
+version = "1.1.0"
 description = "Lightweight Windows screen-capture overlay with local OCR, in-place translation, LaTeX formula extraction, and multimodal AI assistant"
 authors = ["Kelvin Lin"]
 edition = "2021"

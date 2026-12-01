@@ -25,12 +25,19 @@ const PRESET_API_MODELS = [
   "gemini-2.0-flash",
 ];
 
-const PRESET_HOTKEYS = [
+const PRESET_CAPTURE_HOTKEYS = [
   "Alt+Space",
   "Alt+G",
   "Alt+S",
   "Alt+Shift+G",
   "Ctrl+Shift+Space",
+];
+
+const PRESET_WEB_HOTKEYS = [
+  "Alt+W",
+  "Alt+Q",
+  "Alt+Shift+W",
+  "Ctrl+Shift+G",
 ];
 
 function formatRecordedHotkey(e: KeyboardEvent): string | null {
@@ -65,7 +72,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 }) => {
   const [draft, setDraft] = useState<AppSettings>({ ...settings });
   const [autostart, setAutostart] = useState(false);
-  const [recordingHotkey, setRecordingHotkey] = useState(false);
+  const [recordingTarget, setRecordingTarget] = useState<"capture" | "web" | null>(null);
   const [showKey, setShowKey] = useState(false);
   const [saving, setSaving] = useState(false);
   const [fetchingAgy, setFetchingAgy] = useState(false);
@@ -73,6 +80,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [agyModels, setAgyModels] = useState<AgyModelInfo[]>([]);
   const [apiModels, setApiModels] = useState<string[]>(PRESET_API_MODELS);
   const [statusMsg, setStatusMsg] = useState<{ type: "ok" | "err"; text: string } | null>(null);
+
+  useEffect(() => {
+    setDraft({ ...settings });
+  }, [settings]);
 
   useEffect(() => {
     invoke<boolean>("get_autostart_enabled")
@@ -87,17 +98,21 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (recordingHotkey) {
+      if (recordingTarget) {
         e.preventDefault();
         e.stopPropagation();
         if (e.key === "Escape") {
-          setRecordingHotkey(false);
+          setRecordingTarget(null);
           return;
         }
         const combo = formatRecordedHotkey(e);
         if (combo) {
-          setDraft((prev) => ({ ...prev, hotkey: combo }));
-          setRecordingHotkey(false);
+          setDraft((prev) =>
+            recordingTarget === "capture"
+              ? { ...prev, hotkey: combo }
+              : { ...prev, webHotkey: combo }
+          );
+          setRecordingTarget(null);
         }
         return;
       }
@@ -107,7 +122,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     };
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [recordingHotkey, onClose]);
+  }, [recordingTarget, onClose]);
 
   const handleFetchAgyModels = async () => {
     setFetchingAgy(true);
@@ -152,11 +167,22 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   };
 
   const handleSave = async () => {
+    const cleanCap = draft.hotkey.trim();
+    const cleanWeb = draft.webHotkey.trim();
+    if (!cleanCap) {
+      setStatusMsg({ type: "err", text: "全域圈選快捷鍵不可空白" });
+      return;
+    }
+    if (cleanWeb && cleanCap.toLowerCase() === cleanWeb.toLowerCase()) {
+      setStatusMsg({ type: "err", text: "圈選快捷鍵與小視窗快捷鍵不可設為同一組按鍵" });
+      return;
+    }
+
     setSaving(true);
     setStatusMsg(null);
     try {
       await invoke("set_autostart_enabled", { enabled: autostart });
-      await onSave(draft);
+      await onSave({ ...draft, hotkey: cleanCap, webHotkey: cleanWeb });
       onClose();
     } catch (err) {
       setStatusMsg({ type: "err", text: String(err) });
@@ -172,7 +198,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-[435px] max-h-[92vh] flex flex-col rounded-2xl c2g-glass-card c2g-pop-in overflow-hidden"
+        className="w-full max-w-[445px] max-h-[92vh] flex flex-col rounded-2xl c2g-glass-card c2g-pop-in overflow-hidden"
       >
         {/* Header */}
         <div className="flex items-center justify-between px-4 py-3 border-b border-white/[0.08] bg-white/[0.02]">
@@ -242,30 +268,32 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </div>
           )}
 
-          {/* Global Hotkey with 1-Click Recorder */}
+          {/* Global Capture Hotkey */}
           <div className="space-y-2 p-3 rounded-xl bg-white/[0.025] border border-white/[0.08]">
             <div className="flex items-center justify-between">
               <label className="text-slate-200 font-medium">全域圈選快捷鍵（再按一次收回浮層）</label>
               <button
                 type="button"
-                onClick={() => setRecordingHotkey((r) => !r)}
+                onClick={() =>
+                  setRecordingTarget((cur) => (cur === "capture" ? null : "capture"))
+                }
                 className={`flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-medium cursor-pointer transition-colors ${
-                  recordingHotkey
+                  recordingTarget === "capture"
                     ? "bg-amber-500/25 border border-amber-400/60 text-amber-200 animate-pulse"
                     : "bg-white/[0.07] hover:bg-white/[0.14] text-[#8ab4f8]"
                 }`}
               >
                 <Keyboard className="w-3.5 h-3.5" />
-                <span>{recordingHotkey ? "請按下組合鍵..." : "錄製快捷鍵"}</span>
+                <span>{recordingTarget === "capture" ? "請按下組合鍵..." : "錄製快捷鍵"}</span>
               </button>
             </div>
             <div className="flex flex-wrap gap-1.5">
-              {PRESET_HOTKEYS.map((hk) => (
+              {PRESET_CAPTURE_HOTKEYS.map((hk) => (
                 <button
                   key={hk}
                   type="button"
                   onClick={() => {
-                    setRecordingHotkey(false);
+                    setRecordingTarget(null);
                     setDraft({ ...draft, hotkey: hk });
                   }}
                   className={`px-2.5 py-1 rounded-lg border text-[11px] font-mono cursor-pointer transition-colors ${
@@ -284,6 +312,67 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               onChange={(e) => setDraft({ ...draft, hotkey: e.target.value })}
               placeholder="例如 Alt+Space 或 Alt+G"
               className="w-full bg-black/40 border border-white/10 rounded-xl px-3 py-1.5 text-slate-100 font-mono text-xs focus:outline-none focus:border-[#60a5fa]"
+            />
+          </div>
+
+          {/* Direct Mini-Window Global Hotkey */}
+          <div className="space-y-2 p-3 rounded-xl bg-white/[0.025] border border-white/[0.08]">
+            <div className="flex items-center justify-between">
+              <label className="text-purple-200 font-medium">一鍵開啟小視窗快捷鍵</label>
+              <div className="flex items-center gap-1.5">
+                {draft.webHotkey && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setRecordingTarget(null);
+                      setDraft({ ...draft, webHotkey: "" });
+                    }}
+                    className="px-2 py-1 rounded-lg text-[11px] bg-white/[0.05] hover:bg-rose-500/20 text-slate-400 hover:text-rose-200 cursor-pointer transition-colors"
+                  >
+                    停用
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() =>
+                    setRecordingTarget((cur) => (cur === "web" ? null : "web"))
+                  }
+                  className={`flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-medium cursor-pointer transition-colors ${
+                    recordingTarget === "web"
+                      ? "bg-amber-500/25 border border-amber-400/60 text-amber-200 animate-pulse"
+                      : "bg-purple-500/20 hover:bg-purple-500/30 text-purple-200"
+                  }`}
+                >
+                  <Keyboard className="w-3.5 h-3.5" />
+                  <span>{recordingTarget === "web" ? "請按下組合鍵..." : "錄製快捷鍵"}</span>
+                </button>
+              </div>
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {PRESET_WEB_HOTKEYS.map((hk) => (
+                <button
+                  key={hk}
+                  type="button"
+                  onClick={() => {
+                    setRecordingTarget(null);
+                    setDraft({ ...draft, webHotkey: hk });
+                  }}
+                  className={`px-2.5 py-1 rounded-lg border text-[11px] font-mono cursor-pointer transition-colors ${
+                    draft.webHotkey === hk
+                      ? "bg-purple-500/25 border-purple-400 text-purple-100"
+                      : "bg-black/35 border-white/[0.08] text-slate-400 hover:text-slate-200"
+                  }`}
+                >
+                  {hk}
+                </button>
+              ))}
+            </div>
+            <input
+              type="text"
+              value={draft.webHotkey}
+              onChange={(e) => setDraft({ ...draft, webHotkey: e.target.value })}
+              placeholder="例如 Alt+W（留空則停用此快捷鍵）"
+              className="w-full bg-black/40 border border-white/10 rounded-xl px-3 py-1.5 text-slate-100 font-mono text-xs focus:outline-none focus:border-purple-400"
             />
           </div>
 

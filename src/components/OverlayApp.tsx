@@ -6,22 +6,30 @@ import {
   ArrowLeft,
   ArrowUp,
   ArrowUpRight,
+  Calculator,
+  CalendarPlus,
   Check,
   ChevronDown,
+  Code2,
   Copy,
   Download,
+  ExternalLink,
   Eye,
   EyeOff,
   Globe,
   Languages,
   Lasso,
   Loader2,
+  Mail,
+  MapPin,
   RotateCcw,
   ScanText,
   Search,
+  ShoppingBag,
   Sigma,
   Sparkles,
   Square,
+  Table2,
   X,
 } from "lucide-react";
 import type {
@@ -29,10 +37,13 @@ import type {
   GeminiChunkEvent,
   GeminiDoneEvent,
   GeminiErrorEvent,
+  SelectionContextResponse,
+  SmartSuggestion,
   WindowRectNorm,
 } from "../types";
 import { MarkdownView } from "./MarkdownView";
 import { snapStrokeToObject } from "../utils/objectSnap";
+import { safeOpenExternalUrl } from "../utils/safeUrl";
 
 type SelectTool = "circle" | "rect" | "window";
 type ResizeHandle = "nw" | "n" | "ne" | "e" | "se" | "s" | "sw" | "w" | "move";
@@ -115,11 +126,76 @@ const TARGET_LANGS = [
   { id: "日本語", shortLabel: "日本語" },
 ] as const;
 
-const QUICK_ASK_CHIPS = [
-  { label: "重點摘要", prompt: "請幫我精簡整理這個畫面的核心重點與結論。" },
-  { label: "逐步解析", prompt: "請逐步拆解並說明畫面中的原理、邏輯或公式。" },
-  { label: "除錯解題", prompt: "請檢查畫面中的問題或題目，指出關鍵步驟與解答。" },
-] as const;
+function renderSuggestionIcon(icon: string, className = "w-3.5 h-3.5 shrink-0") {
+  switch (icon) {
+    case "shopping":
+      return <ShoppingBag className={className} />;
+    case "calendar":
+    case "ics":
+      return <CalendarPlus className={className} />;
+    case "map":
+      return <MapPin className={className} />;
+    case "formula":
+      return <Sigma className={className} />;
+    case "code":
+      return <Code2 className={className} />;
+    case "link":
+      return <ExternalLink className={className} />;
+    case "mail":
+      return <Mail className={className} />;
+    case "translate":
+      return <Languages className={className} />;
+    case "convert":
+      return <Calculator className={className} />;
+    case "table":
+      return <Table2 className={className} />;
+    case "ocr":
+      return <ScanText className={className} />;
+    case "copy":
+      return <Copy className={className} />;
+    case "search":
+      return <Search className={className} />;
+    default:
+      return <Sparkles className={className} />;
+  }
+}
+
+function getAccentBadgeClass(accent: string, isPrimary: boolean): string {
+  if (!isPrimary) {
+    return "bg-white/[0.045] hover:bg-white/[0.11] border-white/[0.08] text-slate-200";
+  }
+  switch (accent) {
+    case "amber":
+      return "bg-amber-500/18 hover:bg-amber-500/28 border-amber-400/45 text-amber-100";
+    case "emerald":
+      return "bg-emerald-500/18 hover:bg-emerald-500/28 border-emerald-400/45 text-emerald-100";
+    case "purple":
+      return "bg-purple-500/20 hover:bg-purple-500/30 border-purple-400/45 text-purple-100";
+    case "rose":
+      return "bg-rose-500/20 hover:bg-rose-500/30 border-rose-400/45 text-rose-100";
+    default:
+      return "bg-[#4285f4]/22 hover:bg-[#4285f4]/32 border-[#60a5fa]/48 text-sky-100";
+  }
+}
+
+function getCategoryChipClass(categoryId: string): string {
+  switch (categoryId) {
+    case "product":
+      return "bg-amber-500/18 border-amber-400/35 text-amber-200";
+    case "schedule":
+      return "bg-sky-500/18 border-sky-400/35 text-sky-200";
+    case "location":
+    case "unit":
+      return "bg-emerald-500/18 border-emerald-400/35 text-emerald-200";
+    case "formula":
+    case "paper":
+      return "bg-purple-500/18 border-purple-400/35 text-purple-200";
+    case "error":
+      return "bg-rose-500/20 border-rose-400/40 text-rose-200";
+    default:
+      return "bg-white/[0.08] border-white/15 text-slate-300";
+  }
+}
 
 const SPARKLE_COLORS = ["#4285f4", "#ea4335", "#fbbc05", "#34a853", "#a8c7fa"];
 
@@ -306,6 +382,8 @@ export default function OverlayApp() {
   const [copyCheckFlash, setCopyCheckFlash] = useState(false);
   const [thumbDataUrl, setThumbDataUrl] = useState<string | null>(null);
   const [explainResult, setExplainResult] = useState<InlineExplainResult | null>(null);
+  const [contextInfo, setContextInfo] = useState<SelectionContextResponse | null>(null);
+  const [contextLoading, setContextLoading] = useState(false);
   const [dockWidth, setDockWidth] = useState(410);
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -313,6 +391,8 @@ export default function OverlayApp() {
   const dockRef = useRef<HTMLDivElement | null>(null);
   const promptInputRef = useRef<HTMLInputElement | null>(null);
   const inlineStreamIdRef = useRef<string | null>(null);
+  const selectionSeqRef = useRef(0);
+  const arSeqRef = useRef(0);
   const strokePointsRef = useRef<Point[]>([]);
   const particlesRef = useRef<SparkleParticle[]>([]);
   const rectStartRef = useRef<Point | null>(null);
@@ -398,6 +478,43 @@ export default function OverlayApp() {
       setThumbDataUrl(thumb.toDataURL("image/jpeg", 0.86));
     }
   }, [selection, canvasVersion]);
+
+  // Automatically analyze selection context (~45ms WinRT OCR + entity classifier) for custom 1-click suggestions!
+  useEffect(() => {
+    if (!selection || payload?.mode === "append" || selection.w < 16 || selection.h < 16) {
+      selectionSeqRef.current++;
+      setContextInfo(null);
+      setContextLoading(false);
+      return;
+    }
+    const seq = ++selectionSeqRef.current;
+    setContextLoading(true);
+    const timer = window.setTimeout(() => {
+      if (resizeRef.current || selectionSeqRef.current !== seq) return;
+      const vw = Math.max(1, window.innerWidth);
+      const vh = Math.max(1, window.innerHeight);
+      invoke<SelectionContextResponse>("analyze_selection_context", {
+        req: {
+          x: selection.x / vw,
+          y: selection.y / vh,
+          w: selection.w / vw,
+          h: selection.h / vh,
+        },
+      })
+        .then((res) => {
+          if (selectionSeqRef.current === seq) {
+            setContextInfo(res);
+            setContextLoading(false);
+          }
+        })
+        .catch(() => {
+          if (selectionSeqRef.current === seq) {
+            setContextLoading(false);
+          }
+        });
+    }, 110);
+    return () => window.clearTimeout(timer);
+  }, [selection, payload?.mode]);
 
   // Window-level mouseup safety so word-drag or box-resize NEVER sticks if cursor leaves the box
   useEffect(() => {
@@ -552,6 +669,7 @@ export default function OverlayApp() {
   }, []);
 
   const clearArAndExplain = useCallback(() => {
+    arSeqRef.current++;
     if (inlineStreamIdRef.current) {
       invoke("cancel_overlay_inline").catch(() => {});
       inlineStreamIdRef.current = null;
@@ -573,7 +691,10 @@ export default function OverlayApp() {
 
   const resetOverlayState = useCallback(
     (clearPayload = false) => {
+      selectionSeqRef.current++;
       clearArAndExplain();
+      setContextInfo(null);
+      setContextLoading(false);
       setSelection(null);
       setHoveredWin(null);
       setLiveDragRect(null);
@@ -711,6 +832,7 @@ export default function OverlayApp() {
       if (vw <= 0 || vh <= 0) return;
 
       const resolvedLang = langOverride ?? targetLang;
+      const myArSeq = ++arSeqRef.current;
       setExplainResult(null);
       setShowLangMenu(false);
       setShowOriginalPeek(false);
@@ -735,6 +857,7 @@ export default function OverlayApp() {
             useAi,
           },
         });
+        if (arSeqRef.current !== myArSeq) return;
 
         const sortedBlocks = [...res.blocks].sort((a, b) => a.box_2d[0] - b.box_2d[0]);
 
@@ -789,6 +912,7 @@ export default function OverlayApp() {
           );
         }
       } catch (err) {
+        if (arSeqRef.current !== myArSeq) return;
         setArLoading(false);
         setArError(String(err));
       }
@@ -893,6 +1017,49 @@ export default function OverlayApp() {
       }
     },
     [selection, committing, customPrompt, resetOverlayState]
+  );
+
+  const handleExecuteSuggestion = useCallback(
+    async (s: SmartSuggestion) => {
+      switch (s.actionType) {
+        case "open_url":
+          await safeOpenExternalUrl(s.payload, false);
+          await handleCancel();
+          break;
+        case "open_side_url":
+          await safeOpenExternalUrl(s.payload, true);
+          await handleCancel();
+          break;
+        case "export_ics":
+          try {
+            await invoke("export_and_open_ics", { payload: s.payload });
+            flashCopied("✓ 已建立並開啟 .ics 行事曆檔案");
+          } catch (err) {
+            flashCopied(`行事曆匯出失敗：${err}`);
+          }
+          break;
+        case "ask_ai":
+          await handleCommit("ask", s.payload);
+          break;
+        case "run_ar_translate":
+          await handleRunAr("translate");
+          break;
+        case "run_latex":
+          await handleRunExplain();
+          break;
+        case "run_ocr":
+          await handleRunAr("ocr");
+          break;
+        case "copy_text":
+          await invoke("copy_text", { text: s.payload });
+          flashCopied(`✓ 已複製：${s.payload.slice(0, 32)}`);
+          break;
+        case "google_lens":
+          await handleCommit("google_search", "");
+          break;
+      }
+    },
+    [flashCopied, handleCancel, handleCommit, handleRunAr, handleRunExplain]
   );
 
   const selectedOcrText =
@@ -2096,40 +2263,85 @@ export default function OverlayApp() {
 
       {/* ========================================================================
           SINGLE CONTEXTUAL SIDE COMPANION CARD (`Ask Gemini` <-> `Σ LaTeX`)
-          Zero overlap with Unified Smart Dock!
+          Dynamically adapts to selection content (Product / Calendar / Map / Formula / Code)
          ======================================================================== */}
       {selection && payload?.mode !== "append" && arMode !== "ocr" && !explainResult && (
         <div
           onMouseDown={(e) => e.stopPropagation()}
-          style={getSideCardStyle(348, 250)}
+          style={getSideCardStyle(368, 336)}
           className="fixed z-40 rounded-2xl c2g-glass-card backdrop-blur-2xl c2g-pop-in overflow-hidden"
         >
-          {/* Card Header */}
-          <div className="flex items-center justify-between px-3.5 py-2 border-b border-white/[0.07] bg-white/[0.02] text-[11px] text-slate-400">
-            <div className="flex items-center gap-1.5">
-              <Sparkles className="w-3.5 h-3.5 text-[#8ab4f8]" />
-              <span className="font-semibold text-slate-100">Ask Gemini</span>
-              <span className="text-[10px] font-mono text-slate-500">
+          {/* Card Header with Dynamic Category Badge */}
+          <div className="flex items-center justify-between gap-2 px-3.5 py-2 border-b border-white/[0.07] bg-white/[0.02] text-[11px] text-slate-400">
+            <div className="flex items-center gap-1.5 min-w-0">
+              <Sparkles className="w-3.5 h-3.5 text-[#8ab4f8] shrink-0" />
+              <span className="font-semibold text-slate-100 shrink-0">Ask Gemini</span>
+              {contextInfo && (
+                <span
+                  className={`px-2 py-0.5 rounded-full border text-[10px] font-medium truncate ${getCategoryChipClass(
+                    contextInfo.categoryId
+                  )}`}
+                >
+                  {contextInfo.categoryLabel}
+                </span>
+              )}
+              <span className="text-[10px] font-mono text-slate-500 shrink-0">
                 {physW}×{physH}
               </span>
             </div>
             <button
               onClick={handleCancel}
               title="關閉 (Esc)"
-              className="p-1 rounded-lg text-slate-400 hover:text-white hover:bg-white/10 cursor-pointer"
+              className="p-1 rounded-lg text-slate-400 hover:text-white hover:bg-white/10 cursor-pointer shrink-0"
             >
               <X className="w-3.5 h-3.5" />
             </button>
           </div>
 
           <div className="p-3 space-y-2.5">
-            {/* Thumbnail + Input */}
-            <div className="flex items-center gap-2.5">
+            {/* Highlighted Entity Preview (Date / Price / Address / Conversion / URL) */}
+            {contextInfo?.entityPreview && (
+              <div className="px-2.5 py-1.5 rounded-xl bg-white/[0.035] border border-white/[0.07] text-[11px] text-sky-200 truncate">
+                {contextInfo.entityPreview}
+              </div>
+            )}
+
+            {/* Context-Aware Tailored Action Suggestions */}
+            {contextLoading ? (
+              <div className="flex items-center gap-1.5">
+                <div className="h-6 w-24 rounded-full c2g-chip-shimmer" />
+                <div className="h-6 w-28 rounded-full c2g-chip-shimmer" />
+              </div>
+            ) : (
+              contextInfo &&
+              contextInfo.suggestions.length > 0 && (
+                <div className="flex flex-wrap gap-1.5">
+                  {contextInfo.suggestions.map((s, idx) => (
+                    <button
+                      key={s.id}
+                      disabled={committing}
+                      onClick={() => handleExecuteSuggestion(s)}
+                      title={s.subtitle || s.label}
+                      className={`flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-[11px] font-medium transition-all cursor-pointer disabled:opacity-50 ${getAccentBadgeClass(
+                        s.accent,
+                        idx === 0
+                      )}`}
+                    >
+                      {renderSuggestionIcon(s.icon)}
+                      <span className="truncate max-w-[200px]">{s.label}</span>
+                    </button>
+                  ))}
+                </div>
+              )
+            )}
+
+            {/* Thumbnail + Input + Direct Send */}
+            <div className="flex items-center gap-2 pt-0.5">
               {thumbDataUrl && (
                 <img
                   src={thumbDataUrl}
                   alt="crop-preview"
-                  className="h-10 w-auto max-w-[78px] rounded-lg border border-white/15 object-cover bg-black/50 shrink-0"
+                  className="h-9 w-auto max-w-[68px] rounded-lg border border-white/15 object-cover bg-black/50 shrink-0"
                 />
               )}
               <input
@@ -2148,57 +2360,14 @@ export default function OverlayApp() {
                     }
                   }
                 }}
-                placeholder="問任何問題，或輸入搜尋字詞..."
-                className="w-full bg-transparent text-[13px] text-slate-100 placeholder-slate-400 focus:outline-none py-1"
+                placeholder="問任何問題，或自訂指令..."
+                className="flex-1 min-w-0 bg-white/[0.03] border border-white/[0.08] focus:border-[#60a5fa]/65 rounded-xl px-2.5 py-1.5 text-[12.5px] text-slate-100 placeholder-slate-400 focus:outline-none transition-colors"
               />
-            </div>
-
-            {/* 1-Click Quick Prompt Chips */}
-            <div className="flex items-center gap-1.5 flex-wrap">
-              {QUICK_ASK_CHIPS.map((chip) => (
-                <button
-                  key={chip.label}
-                  disabled={committing}
-                  onClick={() => handleCommit("ask", chip.prompt)}
-                  className="px-2.5 py-0.5 rounded-full bg-white/[0.045] hover:bg-[#4285f4]/22 border border-white/[0.08] hover:border-[#60a5fa]/40 text-[11px] text-slate-300 hover:text-[#dbeafe] transition-colors cursor-pointer"
-                >
-                  {chip.label}
-                </button>
-              ))}
-            </div>
-
-            {/* Action Footer */}
-            <div className="flex items-center justify-between pt-1 border-t border-white/[0.06]">
-              <div className="flex items-center gap-1.5">
-                <button
-                  disabled={committing}
-                  onClick={() => handleCommit("google_search")}
-                  title={
-                    customPrompt.trim()
-                      ? "用網頁搜尋輸入文字"
-                      : "開啟網頁以圖搜圖"
-                  }
-                  className="flex items-center gap-1 px-2.5 py-1 rounded-full bg-white/[0.05] hover:bg-white/[0.12] border border-white/[0.08] text-[11px] text-slate-200 cursor-pointer transition-colors"
-                >
-                  <Search className="w-3.5 h-3.5 text-sky-300" />
-                  <span>{customPrompt.trim() ? "網頁搜尋" : "以圖搜圖"}</span>
-                </button>
-                <button
-                  disabled={committing}
-                  onClick={() => handleCommit("web_gemini")}
-                  title="送往 Chrome Gemini 獨立小視窗 (Shift+Enter)"
-                  className="flex items-center gap-1 px-2.5 py-1 rounded-full bg-white/[0.05] hover:bg-white/[0.12] border border-white/[0.08] text-[11px] text-slate-200 cursor-pointer transition-colors"
-                >
-                  <Globe className="w-3 h-3 text-[#8ab4f8]" />
-                  <span>小視窗</span>
-                </button>
-              </div>
-
               <button
                 disabled={committing}
                 onClick={() => handleCommit("ask")}
                 title="送往主對話面板詢問 (Enter)"
-                className="w-8 h-8 rounded-full c2g-aurora-btn text-white flex items-center justify-center cursor-pointer transition-all disabled:opacity-50"
+                className="w-8 h-8 rounded-full c2g-aurora-btn text-white flex items-center justify-center cursor-pointer transition-all disabled:opacity-50 shrink-0"
               >
                 {committing ? (
                   <Loader2 className="w-4 h-4 animate-spin" />
@@ -2206,6 +2375,12 @@ export default function OverlayApp() {
                   <ArrowUp className="w-4 h-4" />
                 )}
               </button>
+            </div>
+
+            {/* Subtle Footer Hint (actions stay uncluttered on bottom Dock) */}
+            <div className="flex items-center justify-between text-[10px] text-slate-500 px-0.5">
+              <span>Enter 送主對話 · Shift+Enter 開小視窗</span>
+              <span className="font-mono">Ctrl+C 複製</span>
             </div>
           </div>
         </div>

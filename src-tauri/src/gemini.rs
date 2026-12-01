@@ -116,6 +116,18 @@ pub async fn run_stream_chat(
     run_stream_chat_with_prefix(app, "gemini", false, req, cancel_flag).await;
 }
 
+fn validate_model_name(raw: &str) -> Result<&str, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        return Err("模型名稱格式無效".to_string());
+    }
+    Ok(trimmed)
+}
+
 pub async fn run_stream_chat_with_prefix(
     app: AppHandle,
     event_prefix: &str,
@@ -133,17 +145,29 @@ pub async fn run_stream_chat_with_prefix(
             &evt_error,
             ErrorEvent {
                 stream_id: req.stream_id,
-                error: "尚未設定 Gemini API Key，請點右上角齒輪填入（或切換至 AGY 模式免金鑰使用）。"
+                error: "尚未設定 Gemini API Key，請點右上角齒輪填入（或切換至本機 CLI 模式）。"
                     .to_string(),
             },
         );
         return;
     }
 
-    let model = req.model.trim();
+    let model = match validate_model_name(&req.model) {
+        Ok(m) => m,
+        Err(e) => {
+            let _ = app.emit(
+                &evt_error,
+                ErrorEvent {
+                    stream_id: req.stream_id,
+                    error: e,
+                },
+            );
+            return;
+        }
+    };
     let url = format!(
-        "https://generativelanguage.googleapis.com/v1beta/models/{}:streamGenerateContent?alt=sse&key={}",
-        model, api_key
+        "https://generativelanguage.googleapis.com/v1beta/models/{}:streamGenerateContent?alt=sse",
+        model
     );
 
     let mut body = json!({
@@ -161,7 +185,13 @@ pub async fn run_stream_chat_with_prefix(
     }
 
     let client = reqwest::Client::new();
-    let resp = match client.post(&url).json(&body).send().await {
+    let resp = match client
+        .post(&url)
+        .header("x-goog-api-key", api_key)
+        .json(&body)
+        .send()
+        .await
+    {
         Ok(r) => r,
         Err(e) => {
             let _ = app.emit(
@@ -315,10 +345,10 @@ pub async fn generate_ar_json_fast(
         .map_err(|e| format!("編碼圖片失敗: {e}"))?;
     let b64 = BASE64.encode(&jpeg_bytes);
 
+    let model = validate_model_name(model)?;
     let url = format!(
-        "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent?key={}",
-        model.trim(),
-        api_key
+        "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent",
+        model
     );
 
     let body = json!({
@@ -350,6 +380,7 @@ pub async fn generate_ar_json_fast(
 
     let resp = client
         .post(&url)
+        .header("x-goog-api-key", api_key)
         .json(&body)
         .send()
         .await
@@ -390,10 +421,10 @@ pub async fn generate_with_image(
         return Err("請先設定 Gemini API Key".to_string());
     }
 
+    let model = validate_model_name(model)?;
     let url = format!(
-        "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent?key={}",
-        model.trim(),
-        api_key
+        "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent",
+        model
     );
 
     let body = json!({
@@ -416,6 +447,7 @@ pub async fn generate_with_image(
     let client = reqwest::Client::new();
     let resp = client
         .post(&url)
+        .header("x-goog-api-key", api_key)
         .json(&body)
         .send()
         .await
@@ -465,13 +497,11 @@ pub async fn fetch_available_models(api_key: &str) -> Result<Vec<String>, String
     if api_key.is_empty() {
         return Err("請先輸入 API Key".to_string());
     }
-    let url = format!(
-        "https://generativelanguage.googleapis.com/v1beta/models?key={}",
-        api_key
-    );
+    let url = "https://generativelanguage.googleapis.com/v1beta/models";
     let client = reqwest::Client::new();
     let resp = client
-        .get(&url)
+        .get(url)
+        .header("x-goog-api-key", api_key)
         .send()
         .await
         .map_err(|e| format!("讀取模型清單失敗: {e}"))?;

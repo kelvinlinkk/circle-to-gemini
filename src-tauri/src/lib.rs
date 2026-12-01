@@ -3,16 +3,17 @@ mod autostart;
 mod browser_app;
 mod capture;
 mod config;
+mod context_analyzer;
 mod gemini;
 mod win_ocr;
 
 use agy::{
-    list_agy_models, ocr_via_agy, resolve_fast_cli_model, run_agy_json_prompt, run_agy_stream,
-    run_agy_stream_with_prefix, AgyModelInfo,
+    list_agy_models, ocr_via_agy, prune_old_captures, resolve_fast_cli_model, run_agy_json_prompt,
+    run_agy_stream, run_agy_stream_with_prefix, AgyModelInfo,
 };
 use autostart::{is_autostart_enabled, set_autostart};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
-use browser_app::{open_gemini_browser_app, open_google_search_app};
+use browser_app::{open_gemini_browser_app, open_google_search_app, open_url_with_fallback};
 use capture::{
     capture_monitor_at_cursor, copy_png_base64_to_clipboard, copy_rgba_to_clipboard,
     copy_text_to_clipboard, crop_normalized_to_png, CapturePayload, CapturedScreen,
@@ -20,6 +21,9 @@ use capture::{
 use config::{
     load_conversations, load_settings, save_conversations_to_disk, save_settings_to_disk,
     AppSettings, Conversation,
+};
+use context_analyzer::{
+    analyze_image_context, export_and_open_ics_file, SelectionContextResponse,
 };
 use gemini::{
     fetch_available_models, generate_ar_json_fast, ocr_extract, run_stream_chat,
@@ -46,6 +50,7 @@ struct AppState {
     active_cancel: Mutex<Option<Arc<AtomicBool>>>,
     overlay_cancel: Mutex<Option<Arc<AtomicBool>>>,
     tray_capture_item: Mutex<Option<MenuItem<Wry>>>,
+    tray_web_item: Mutex<Option<MenuItem<Wry>>>,
     tray_autostart_item: Mutex<Option<CheckMenuItem<Wry>>>,
     tray_icon: Mutex<Option<TrayIcon<Wry>>>,
 }
@@ -114,10 +119,24 @@ struct AppendScreenshotEvent {
     image_data_url: String,
 }
 
+fn lock_or_recover<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 pub fn log_line(msg: &str) {
     use std::io::Write;
     let path = std::env::temp_dir().join("circle-to-gemini.log");
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+    let truncate = std::fs::metadata(&path)
+        .map(|m| m.len() > 256 * 1024)
+        .unwrap_or(false);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).write(true);
+    if truncate {
+        opts.truncate(true);
+    } else {
+        opts.append(true);
+    }
+    if let Ok(mut f) = opts.open(path) {
         let ts = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis())
@@ -189,12 +208,12 @@ fn show_and_focus_panel(app: &AppHandle) {
 
 fn cancel_capture_inner(app: &AppHandle) {
     let state = app.state::<AppState>();
-    if let Some(flag) = state.overlay_cancel.lock().unwrap().take() {
+    if let Some(flag) = lock_or_recover(&state.overlay_cancel).take() {
         flag.store(true, Ordering::Relaxed);
     }
     hide_overlay_safely(app);
-    *state.latest_capture.lock().unwrap() = None;
-    *state.pending_payload.lock().unwrap() = None;
+    *lock_or_recover(&state.latest_capture) = None;
+    *lock_or_recover(&state.pending_payload) = None;
 
     if state.panel_was_visible.load(Ordering::Relaxed) {
         show_and_focus_panel(app);
@@ -217,16 +236,32 @@ fn dock_panel_right(app: &AppHandle) {
     }
 }
 
-fn sync_tray_hotkey_label(app: &AppHandle, hotkey: &str) {
+fn sync_tray_hotkey_labels(app: &AppHandle, capture_hk: &str, web_hk: &str) {
     let state = app.state::<AppState>();
-    let item_guard = state.tray_capture_item.lock().unwrap();
+    let item_guard = lock_or_recover(&state.tray_capture_item);
     if let Some(ref item) = *item_guard {
-        let _ = item.set_text(format!("✦ 圈選畫面 ({hotkey})"));
+        let _ = item.set_text(format!("✦ 圈選畫面 ({capture_hk})"));
     }
     drop(item_guard);
-    let tray_guard = state.tray_icon.lock().unwrap();
+
+    let web_guard = lock_or_recover(&state.tray_web_item);
+    if let Some(ref item) = *web_guard {
+        if web_hk.trim().is_empty() {
+            let _ = item.set_text("開啟網頁小視窗");
+        } else {
+            let _ = item.set_text(format!("開啟網頁小視窗 ({web_hk})"));
+        }
+    }
+    drop(web_guard);
+
+    let tray_guard = lock_or_recover(&state.tray_icon);
     if let Some(ref tray) = *tray_guard {
-        let _ = tray.set_tooltip(Some(format!("Circle to Gemini — 按 {hotkey} 圈選畫面")));
+        let tip = if web_hk.trim().is_empty() {
+            format!("Circle to Gemini — 圈選 {capture_hk}")
+        } else {
+            format!("Circle to Gemini — 圈選 {capture_hk} · 小視窗 {web_hk}")
+        };
+        let _ = tray.set_tooltip(Some(tip));
     }
 }
 
@@ -245,7 +280,7 @@ fn start_capture_flow_inner(app: &AppHandle, mode: String) -> Result<(), String>
     let state = app.state::<AppState>();
 
     // Cancel any leftover overlay stream before a fresh capture
-    if let Some(flag) = state.overlay_cancel.lock().unwrap().take() {
+    if let Some(flag) = lock_or_recover(&state.overlay_cancel).take() {
         flag.store(true, Ordering::Relaxed);
     }
 
@@ -285,11 +320,11 @@ fn start_capture_flow_inner(app: &AppHandle, mode: String) -> Result<(), String>
     let mon_h = captured.mon_h;
 
     {
-        let mut latest = state.latest_capture.lock().unwrap();
+        let mut latest = lock_or_recover(&state.latest_capture);
         *latest = Some(captured);
     }
     {
-        let mut pending = state.pending_payload.lock().unwrap();
+        let mut pending = lock_or_recover(&state.pending_payload);
         *pending = Some(payload.clone());
     }
 
@@ -318,7 +353,7 @@ fn trigger_capture(app: AppHandle, mode: Option<String>) -> Result<(), String> {
 
 #[tauri::command]
 fn get_pending_capture(state: State<'_, AppState>) -> Option<CapturePayload> {
-    state.pending_payload.lock().unwrap().take()
+    lock_or_recover(&state.pending_payload).take()
 }
 
 #[tauri::command]
@@ -328,16 +363,45 @@ fn cancel_capture(app: AppHandle) {
 
 #[tauri::command]
 fn cancel_overlay_inline(state: State<'_, AppState>) {
-    if let Some(flag) = state.overlay_cancel.lock().unwrap().take() {
+    if let Some(flag) = lock_or_recover(&state.overlay_cancel).take() {
         flag.store(true, Ordering::Relaxed);
     }
+}
+
+#[tauri::command]
+async fn analyze_selection_context(
+    state: State<'_, AppState>,
+    req: CropRectRequest,
+) -> Result<SelectionContextResponse, String> {
+    let cropped_rgba = {
+        let guard = lock_or_recover(&state.latest_capture);
+        let captured = guard
+            .as_ref()
+            .ok_or_else(|| "找不到截圖資料".to_string())?;
+        let (_, rgba) = crop_normalized_to_png(&captured.rgba, req.x, req.y, req.w, req.h)?;
+        rgba
+    };
+
+    tokio::task::spawn_blocking(move || analyze_image_context(&cropped_rgba))
+        .await
+        .map_err(|e| format!("情境分析執行失敗: {e}"))
+}
+
+#[tauri::command]
+fn export_and_open_ics(app: AppHandle, payload: String) -> Result<String, String> {
+    export_and_open_ics_file(&app, &payload)
+}
+
+#[tauri::command]
+fn open_safe_url(app: AppHandle, url: String, side_window: Option<bool>) -> Result<(), String> {
+    open_url_with_fallback(&app, &url, side_window.unwrap_or(false))
 }
 
 /// Non-destructively copies the cropped lossless RGBA image to the clipboard WITHOUT closing the overlay.
 #[tauri::command]
 fn copy_selection_image(state: State<'_, AppState>, req: CropRectRequest) -> Result<(), String> {
     let cropped_rgba = {
-        let guard = state.latest_capture.lock().unwrap();
+        let guard = lock_or_recover(&state.latest_capture);
         let captured = guard
             .as_ref()
             .ok_or_else(|| "找不到截圖資料，請重新圈選".to_string())?;
@@ -355,7 +419,7 @@ fn save_selection_image(
     req: CropRectRequest,
 ) -> Result<String, String> {
     let (png_bytes, cropped_rgba) = {
-        let guard = state.latest_capture.lock().unwrap();
+        let guard = lock_or_recover(&state.latest_capture);
         let captured = guard
             .as_ref()
             .ok_or_else(|| "找不到截圖資料，請重新圈選".to_string())?;
@@ -492,7 +556,7 @@ async fn run_overlay_ar_blocks(
 ) -> Result<OverlayArResponse, String> {
     let t0 = std::time::Instant::now();
     let (png_bytes, cropped_rgba) = {
-        let guard = state.latest_capture.lock().unwrap();
+        let guard = lock_or_recover(&state.latest_capture);
         let captured = guard
             .as_ref()
             .ok_or_else(|| "找不到截圖資料，請重新圈選".to_string())?;
@@ -500,7 +564,7 @@ async fn run_overlay_ar_blocks(
     };
 
     let data_url = format!("data:image/png;base64,{}", BASE64.encode(&png_bytes));
-    let settings = state.settings.lock().unwrap().clone();
+    let settings = lock_or_recover(&state.settings).clone();
     let use_api_explicit =
         settings.default_mode == "api" && !settings.api_key.trim().is_empty();
 
@@ -693,7 +757,7 @@ fn run_overlay_inline(
     req: OverlayInlineRequest,
 ) -> Result<OverlayInlineStarted, String> {
     let (png_bytes, _) = {
-        let guard = state.latest_capture.lock().unwrap();
+        let guard = lock_or_recover(&state.latest_capture);
         let captured = guard
             .as_ref()
             .ok_or_else(|| "找不到截圖資料，請重新圈選".to_string())?;
@@ -715,7 +779,7 @@ fn run_overlay_inline(
 
     let auto_copy = req.action == "ocr" || req.action == "latex" || req.action == "explain";
 
-    let settings = state.settings.lock().unwrap().clone();
+    let settings = lock_or_recover(&state.settings).clone();
     let use_api = settings.default_mode == "api" && !settings.api_key.trim().is_empty();
     let fallback = if use_api {
         settings.model.as_str()
@@ -727,7 +791,7 @@ fn run_overlay_inline(
 
     let cancel_flag = Arc::new(AtomicBool::new(false));
     {
-        let mut active = state.overlay_cancel.lock().unwrap();
+        let mut active = lock_or_recover(&state.overlay_cancel);
         if let Some(prev) = active.take() {
             prev.store(true, Ordering::Relaxed);
         }
@@ -790,12 +854,12 @@ fn escalate_overlay_to_panel(
     state: State<'_, AppState>,
     req: EscalateToPanelRequest,
 ) -> Result<(), String> {
-    if let Some(flag) = state.overlay_cancel.lock().unwrap().take() {
+    if let Some(flag) = lock_or_recover(&state.overlay_cancel).take() {
         flag.store(true, Ordering::Relaxed);
     }
     hide_overlay_safely(&app);
-    *state.latest_capture.lock().unwrap() = None;
-    *state.pending_payload.lock().unwrap() = None;
+    *lock_or_recover(&state.latest_capture) = None;
+    *lock_or_recover(&state.pending_payload) = None;
 
     show_and_focus_panel(&app);
     let _ = app.emit("import-overlay-turn", req);
@@ -809,7 +873,7 @@ fn commit_selection(
     req: CommitSelectionRequest,
 ) -> Result<(), String> {
     let (png_bytes, cropped_rgba) = {
-        let mut guard = state.latest_capture.lock().unwrap();
+        let mut guard = lock_or_recover(&state.latest_capture);
         let captured = guard
             .as_ref()
             .ok_or_else(|| "找不到截圖資料，請重新圈選".to_string())?;
@@ -817,9 +881,9 @@ fn commit_selection(
         *guard = None;
         res
     };
-    *state.pending_payload.lock().unwrap() = None;
+    *lock_or_recover(&state.pending_payload) = None;
 
-    if let Some(flag) = state.overlay_cancel.lock().unwrap().take() {
+    if let Some(flag) = lock_or_recover(&state.overlay_cancel).take() {
         flag.store(true, Ordering::Relaxed);
     }
 
@@ -851,7 +915,7 @@ fn commit_selection(
                 .map_err(|e| format!("儲存圖片失敗: {e}"))?;
         }
         "google_search" => {
-            open_google_search_app(Some(data_url), req.prompt)?;
+            open_google_search_app(&app, Some(data_url), req.prompt)?;
         }
         "web_gemini" => {
             open_gemini_browser_app(Some(data_url), req.prompt)?;
@@ -866,7 +930,7 @@ fn commit_selection(
             );
         }
         _ => {
-            let default_mode = state.settings.lock().unwrap().default_mode.clone();
+            let default_mode = lock_or_recover(&state.settings).default_mode.clone();
             if default_mode == "web" && req.action == "ask" {
                 open_gemini_browser_app(Some(data_url), req.prompt)?;
             } else {
@@ -888,15 +952,14 @@ fn commit_selection(
 
 #[tauri::command]
 fn get_settings(state: State<'_, AppState>) -> AppSettings {
-    state.settings.lock().unwrap().clone()
+    lock_or_recover(&state.settings).clone()
 }
 
-fn register_hotkey(app: &AppHandle, hotkey: &str) -> Result<(), String> {
+fn register_capture_shortcut(app: &AppHandle, hotkey: &str) -> Result<(), String> {
     let gs = app.global_shortcut();
-    let _ = gs.unregister_all();
     let app_handle = app.clone();
     gs.on_shortcut(hotkey, move |_app, _shortcut, event| {
-        log_line(&format!("hotkey event state={:?}", event.state));
+        log_line(&format!("hotkey[capture] event state={:?}", event.state));
         if event.state == ShortcutState::Pressed {
             let handle = app_handle.clone();
             let overlay_open = handle
@@ -912,7 +975,45 @@ fn register_hotkey(app: &AppHandle, hotkey: &str) -> Result<(), String> {
             }
         }
     })
-    .map_err(|e| format!("註冊全域快捷鍵 '{hotkey}' 失敗: {e}"))
+    .map_err(|e| format!("註冊圈選快捷鍵 '{hotkey}' 失敗（可能與其他程式衝突）: {e}"))
+}
+
+fn register_web_shortcut(app: &AppHandle, web_hotkey: &str) -> Result<(), String> {
+    let gs = app.global_shortcut();
+    gs.on_shortcut(web_hotkey, move |_app, _shortcut, event| {
+        log_line(&format!("hotkey[web] event state={:?}", event.state));
+        if event.state == ShortcutState::Pressed {
+            let _ = open_gemini_browser_app(None, None);
+        }
+    })
+    .map_err(|e| format!("註冊小視窗快捷鍵 '{web_hotkey}' 失敗（可能與其他程式衝突）: {e}"))
+}
+
+fn sync_global_hotkeys(app: &AppHandle, capture_hk: &str, web_hk: &str) -> Result<(), String> {
+    let cap = capture_hk.trim();
+    let web = web_hk.trim();
+    if cap.is_empty() {
+        return Err("圈選快捷鍵不可為空".to_string());
+    }
+    if !web.is_empty() && cap.eq_ignore_ascii_case(web) {
+        return Err("圈選快捷鍵與小視窗快捷鍵不可相同".to_string());
+    }
+
+    let gs = app.global_shortcut();
+    let _ = gs.unregister_all();
+
+    if let Err(err) = register_capture_shortcut(app, cap) {
+        // Restore previous saved shortcuts if applying new capture shortcut fails
+        return Err(err);
+    }
+
+    if !web.is_empty() {
+        if let Err(err) = register_web_shortcut(app, web) {
+            return Err(err);
+        }
+    }
+
+    Ok(())
 }
 
 #[tauri::command]
@@ -921,19 +1022,27 @@ fn save_settings(
     state: State<'_, AppState>,
     settings: AppSettings,
 ) -> Result<(), String> {
-    let old_hotkey = state.settings.lock().unwrap().hotkey.clone();
-    let clean_hk = settings.hotkey.trim().to_string();
-    if old_hotkey != clean_hk && !clean_hk.is_empty() {
-        register_hotkey(&app, &clean_hk)?;
-        sync_tray_hotkey_label(&app, &clean_hk);
+    let prev_settings = lock_or_recover(&state.settings).clone();
+    let clean_cap = settings.hotkey.trim().to_string();
+    let clean_web = settings.web_hotkey.trim().to_string();
+
+    if let Err(e) = sync_global_hotkeys(&app, &clean_cap, &clean_web) {
+        // Roll back runtime hotkeys to previous working configuration
+        let _ = sync_global_hotkeys(&app, &prev_settings.hotkey, &prev_settings.web_hotkey);
+        return Err(e);
     }
+    sync_tray_hotkey_labels(&app, &clean_cap, &clean_web);
 
     if let Some(panel) = app.get_webview_window("panel") {
         let _ = panel.set_always_on_top(settings.always_on_top);
     }
 
-    save_settings_to_disk(&app, &settings)?;
-    *state.settings.lock().unwrap() = settings;
+    let mut sanitized = settings;
+    sanitized.hotkey = clean_cap;
+    sanitized.web_hotkey = clean_web;
+
+    save_settings_to_disk(&app, &sanitized)?;
+    *lock_or_recover(&state.settings) = sanitized;
     Ok(())
 }
 
@@ -945,7 +1054,7 @@ fn get_autostart_enabled() -> bool {
 #[tauri::command]
 fn set_autostart_enabled(state: State<'_, AppState>, enabled: bool) -> Result<(), String> {
     set_autostart(enabled)?;
-    if let Some(ref item) = *state.tray_autostart_item.lock().unwrap() {
+    if let Some(ref item) = *lock_or_recover(&state.tray_autostart_item) {
         let _ = item.set_checked(enabled);
     }
     Ok(())
@@ -972,7 +1081,7 @@ fn stream_gemini_chat(
 ) -> Result<(), String> {
     let cancel_flag = Arc::new(AtomicBool::new(false));
     {
-        let mut active = state.active_cancel.lock().unwrap();
+        let mut active = lock_or_recover(&state.active_cancel);
         if let Some(prev) = active.take() {
             prev.store(true, Ordering::Relaxed);
         }
@@ -1005,7 +1114,7 @@ fn stream_agy_chat(
 ) -> Result<(), String> {
     let cancel_flag = Arc::new(AtomicBool::new(false));
     {
-        let mut active = state.active_cancel.lock().unwrap();
+        let mut active = lock_or_recover(&state.active_cancel);
         if let Some(prev) = active.take() {
             prev.store(true, Ordering::Relaxed);
         }
@@ -1035,7 +1144,7 @@ async fn list_agy_models_cmd() -> Result<Vec<AgyModelInfo>, String> {
 
 #[tauri::command]
 fn cancel_gemini_stream(state: State<'_, AppState>) {
-    if let Some(flag) = state.active_cancel.lock().unwrap().take() {
+    if let Some(flag) = lock_or_recover(&state.active_cancel).take() {
         flag.store(true, Ordering::Relaxed);
     }
 }
@@ -1047,7 +1156,7 @@ async fn run_ocr_and_copy(
     image_data_url: String,
 ) -> Result<String, String> {
     let (default_mode, api_key, agy_model) = {
-        let s = state.settings.lock().unwrap();
+        let s = lock_or_recover(&state.settings);
         (s.default_mode.clone(), s.api_key.clone(), s.agy_model.clone())
     };
     let text = if default_mode == "api" && !api_key.trim().is_empty() {
@@ -1077,10 +1186,11 @@ fn open_gemini_web(
 
 #[tauri::command]
 fn open_google_search(
+    app: AppHandle,
     image_data_url: Option<String>,
     query: Option<String>,
 ) -> Result<(), String> {
-    open_google_search_app(image_data_url, query)
+    open_google_search_app(&app, image_data_url, query)
 }
 
 #[tauri::command]
@@ -1109,6 +1219,7 @@ pub fn run() {
             } else {
                 initial_settings.hotkey.trim().to_string()
             };
+            let initial_web_hotkey = initial_settings.web_hotkey.trim().to_string();
             let initial_aot = initial_settings.always_on_top;
 
             // Listen for single-instance wakeup signal from Start Menu / desktop shortcut clicks
@@ -1132,17 +1243,26 @@ pub fn run() {
             }
 
             let mut active_hotkey = initial_hotkey.clone();
-            let reg = register_hotkey(&handle, &initial_hotkey);
+            let reg_cap = register_capture_shortcut(&handle, &initial_hotkey);
+            let reg_web = if !initial_web_hotkey.is_empty() {
+                register_web_shortcut(&handle, &initial_web_hotkey)
+            } else {
+                Ok(())
+            };
             log_line(&format!(
-                "startup: autostart_arg={launched_at_boot} register '{initial_hotkey}' -> {reg:?}"
+                "startup: autostart_arg={launched_at_boot} capture='{initial_hotkey}' -> {reg_cap:?}, web='{initial_web_hotkey}' -> {reg_web:?}"
             ));
-            if reg.is_err() && initial_hotkey != "Alt+G" {
-                if register_hotkey(&handle, "Alt+G").is_ok() {
+
+            // If Windows boot race momentarily blocked user's configured shortcut, retry cleanly before falling back
+            let mut need_delayed_retry = reg_cap.is_err() || reg_web.is_err();
+            if reg_cap.is_err() && initial_hotkey != "Alt+G" && !launched_at_boot {
+                if register_capture_shortcut(&handle, "Alt+G").is_ok() {
                     active_hotkey = "Alt+G".to_string();
+                    need_delayed_retry = false;
                 }
             }
 
-            // Build System Tray synchronized with user's configured hotkey & autostart
+            // Build System Tray synchronized with user's configured hotkeys & autostart
             let item_capture = MenuItem::with_id(
                 app,
                 "capture",
@@ -1152,8 +1272,12 @@ pub fn run() {
             )?;
             let item_panel =
                 MenuItem::with_id(app, "panel", "開啟原生對話面板", true, None::<&str>)?;
-            let item_web =
-                MenuItem::with_id(app, "web", "開啟 Chrome Gemini 小視窗", true, None::<&str>)?;
+            let web_label = if initial_web_hotkey.is_empty() || reg_web.is_err() {
+                "開啟網頁小視窗".to_string()
+            } else {
+                format!("開啟網頁小視窗 ({initial_web_hotkey})")
+            };
+            let item_web = MenuItem::with_id(app, "web", web_label, true, None::<&str>)?;
             let item_autostart = CheckMenuItem::with_id(
                 app,
                 "autostart",
@@ -1175,9 +1299,14 @@ pub fn run() {
             )?;
 
             let autostart_item_clone = item_autostart.clone();
+            let tooltip_init = if initial_web_hotkey.is_empty() {
+                format!("Circle to Gemini — 圈選 {active_hotkey}")
+            } else {
+                format!("Circle to Gemini — 圈選 {active_hotkey} · 小視窗 {initial_web_hotkey}")
+            };
             let mut tray_builder = TrayIconBuilder::new()
                 .menu(&menu)
-                .tooltip(format!("Circle to Gemini — 按 {active_hotkey} 圈選畫面"))
+                .tooltip(tooltip_init)
                 .on_menu_event(move |app, event| match event.id.as_ref() {
                     "capture" => {
                         let h = app.clone();
@@ -1224,13 +1353,66 @@ pub fn run() {
                 active_cancel: Mutex::new(None),
                 overlay_cancel: Mutex::new(None),
                 tray_capture_item: Mutex::new(Some(item_capture)),
+                tray_web_item: Mutex::new(Some(item_web)),
                 tray_autostart_item: Mutex::new(Some(item_autostart)),
                 tray_icon: Mutex::new(Some(tray_icon)),
             });
 
+            if need_delayed_retry {
+                let retry_handle = handle.clone();
+                std::thread::spawn(move || {
+                    for delay_ms in [600u64, 1500, 3000] {
+                        std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                        let (cap_hk, web_hk) = {
+                            let st = retry_handle.state::<AppState>();
+                            let s = lock_or_recover(&st.settings);
+                            (s.hotkey.trim().to_string(), s.web_hotkey.trim().to_string())
+                        };
+                        let gs = retry_handle.global_shortcut();
+                        let _ = gs.unregister_all();
+                        let cap_ok = register_capture_shortcut(&retry_handle, &cap_hk).is_ok();
+                        let web_ok = web_hk.is_empty()
+                            || register_web_shortcut(&retry_handle, &web_hk).is_ok();
+                        log_line(&format!(
+                            "startup delayed hotkey retry ({delay_ms}ms): cap_ok={cap_ok}, web_ok={web_ok}"
+                        ));
+                        if cap_ok && web_ok {
+                            sync_tray_hotkey_labels(&retry_handle, &cap_hk, &web_hk);
+                            return;
+                        }
+                    }
+                    // Final pass: ensure capture hotkey works even if user's custom combo remains genuinely claimed by OS/another app
+                    let (cap_hk, web_hk) = {
+                        let st = retry_handle.state::<AppState>();
+                        let s = lock_or_recover(&st.settings);
+                        (s.hotkey.trim().to_string(), s.web_hotkey.trim().to_string())
+                    };
+                    let gs = retry_handle.global_shortcut();
+                    let _ = gs.unregister_all();
+                    let active_cap = if register_capture_shortcut(&retry_handle, &cap_hk).is_ok() {
+                        cap_hk
+                    } else if cap_hk != "Alt+G"
+                        && register_capture_shortcut(&retry_handle, "Alt+G").is_ok()
+                    {
+                        "Alt+G".to_string()
+                    } else {
+                        cap_hk
+                    };
+                    let active_web = if !web_hk.is_empty()
+                        && register_web_shortcut(&retry_handle, &web_hk).is_ok()
+                    {
+                        web_hk
+                    } else {
+                        String::new()
+                    };
+                    sync_tray_hotkey_labels(&retry_handle, &active_cap, &active_web);
+                });
+            }
+
             // Always start overlay safely hidden + click-through so it NEVER blocks other windows
             hide_overlay_safely(&handle);
             dock_panel_right(&handle);
+            prune_old_captures(&handle);
 
             if let Some(panel) = app.get_webview_window("panel") {
                 let _ = panel.set_always_on_top(initial_aot);
@@ -1253,6 +1435,9 @@ pub fn run() {
             get_pending_capture,
             cancel_capture,
             cancel_overlay_inline,
+            analyze_selection_context,
+            export_and_open_ics,
+            open_safe_url,
             copy_selection_image,
             save_selection_image,
             run_overlay_inline,

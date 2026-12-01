@@ -98,6 +98,52 @@ pub fn clean_latex_output(input: &str) -> String {
     s.to_string()
 }
 
+pub fn validate_cli_model(model: &str) -> bool {
+    let t = model.trim();
+    !t.is_empty()
+        && !t.starts_with('-')
+        && t.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+pub fn validate_conv_id(id: &str) -> bool {
+    let t = id.trim();
+    !t.is_empty()
+        && !t.starts_with('-')
+        && t.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+}
+
+/// Removes stale cached screenshots older than 24h on startup and caps directory at 30 files.
+pub fn prune_old_captures(app: &AppHandle) {
+    let Ok(app_data) = app.path().app_data_dir() else {
+        return;
+    };
+    let dir = app_data.join("captures");
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return;
+    };
+    let now = std::time::SystemTime::now();
+    let max_age = std::time::Duration::from_secs(24 * 3600);
+    let mut kept: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let Ok(meta) = entry.metadata() else { continue };
+        let Ok(modified) = meta.modified() else { continue };
+        if now.duration_since(modified).unwrap_or_default() > max_age {
+            let _ = std::fs::remove_file(&p);
+        } else {
+            kept.push((modified, p));
+        }
+    }
+    if kept.len() > 30 {
+        kept.sort_by_key(|(t, _)| *t);
+        for (_, old) in kept.iter().take(kept.len() - 30) {
+            let _ = std::fs::remove_file(old);
+        }
+    }
+}
+
 pub fn resolve_agy_exe() -> String {
     if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
         let candidate = PathBuf::from(local_app_data)
@@ -275,11 +321,11 @@ pub async fn run_agy_stream_with_prefix(
 
     let exe = resolve_agy_exe();
     let mut cmd = Command::new(&exe);
-    if !model.trim().is_empty() {
+    if validate_cli_model(&model) {
         cmd.arg("--model").arg(model.trim());
     }
     if let Some(ref conv_id) = agy_conversation_id {
-        if !conv_id.trim().is_empty() {
+        if validate_conv_id(conv_id) {
             cmd.arg("--conversation").arg(conv_id.trim());
         }
     }
@@ -506,7 +552,7 @@ pub async fn run_agy_json_prompt(
 
     let exe = resolve_agy_exe();
     let mut cmd = Command::new(&exe);
-    if !model.trim().is_empty() {
+    if validate_cli_model(model) {
         cmd.arg("--model").arg(model.trim());
     }
     cmd.arg("--output-format")

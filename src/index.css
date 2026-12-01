@@ -191,6 +191,20 @@
   animation: c2g-lens-scan 1.5s cubic-bezier(0.4, 0, 0.2, 1) infinite;
 }
 
+@keyframes c2g-chip-pulse {
+  0%, 100% {
+    opacity: 0.45;
+  }
+  50% {
+    opacity: 0.85;
+  }
+}
+
+.c2g-chip-shimmer {
+  background: linear-gradient(90deg, rgba(255, 255, 255, 0.05), rgba(138, 180, 248, 0.12), rgba(255, 255, 255, 0.05));
+  animation: c2g-chip-pulse 1.1s ease-in-out infinite;
+}
+
 /* Custom sleek dark scrollbar */
 ::-webkit-scrollbar {
   width: 5px;

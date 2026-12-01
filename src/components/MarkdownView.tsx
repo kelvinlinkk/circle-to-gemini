@@ -4,8 +4,8 @@ import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
 import rehypeKatex from "rehype-katex";
 import { invoke } from "@tauri-apps/api/core";
-import { openUrl } from "@tauri-apps/plugin-opener";
 import { Check, Copy } from "lucide-react";
+import { safeOpenExternalUrl } from "../utils/safeUrl";
 
 interface MarkdownViewProps {
   content: string;
@@ -88,7 +88,7 @@ export const MarkdownView: React.FC<MarkdownViewProps> = memo(({ content }) => {
                 href={href}
                 onClick={(e) => {
                   e.preventDefault();
-                  if (href) openUrl(href);
+                  if (href) safeOpenExternalUrl(href);
                 }}
                 className="text-sky-400 hover:text-sky-300 underline decoration-sky-400/45 underline-offset-2 cursor-pointer"
               >

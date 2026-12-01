@@ -19,6 +19,7 @@ export interface AppSettings {
   model: string;
   agyModel: string;
   hotkey: string;
+  webHotkey: string;
   defaultMode: "agy" | "api" | "web";
   enableSearchGrounding: boolean;
   systemPrompt: string;
@@ -81,4 +82,31 @@ export interface GeminiDoneEvent {
 export interface GeminiErrorEvent {
   streamId: string;
   error: string;
+}
+
+export interface SmartSuggestion {
+  id: string;
+  label: string;
+  subtitle?: string | null;
+  icon: string;
+  accent: string;
+  actionType:
+    | "open_url"
+    | "open_side_url"
+    | "export_ics"
+    | "ask_ai"
+    | "run_ar_translate"
+    | "run_latex"
+    | "run_ocr"
+    | "copy_text"
+    | "google_lens";
+  payload: string;
+}
+
+export interface SelectionContextResponse {
+  categoryId: string;
+  categoryLabel: string;
+  entityPreview?: string | null;
+  ocrSnippet: string;
+  suggestions: SmartSuggestion[];
 }

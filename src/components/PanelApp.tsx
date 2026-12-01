@@ -2,7 +2,7 @@ import React, { memo, useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
-import { openUrl } from "@tauri-apps/plugin-opener";
+import { safeOpenExternalUrl } from "../utils/safeUrl";
 import {
   Camera,
   Check,
@@ -45,6 +45,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   model: "gemini-2.5-flash",
   agyModel: "",
   hotkey: "Alt+G",
+  webHotkey: "Alt+W",
   defaultMode: "agy",
   enableSearchGrounding: true,
   systemPrompt:
@@ -147,7 +148,7 @@ const MessageItem = memo<MessageItemProps>(
                 {msg.sources.map((src, idx) => (
                   <button
                     key={idx}
-                    onClick={() => openUrl(src.uri)}
+                    onClick={() => safeOpenExternalUrl(src.uri)}
                     className="flex items-center gap-1 px-2 py-0.5 rounded-full bg-white/[0.04] border border-white/10 hover:border-[#4285f4]/60 text-[10.5px] text-sky-300 max-w-[200px] truncate cursor-pointer transition-colors"
                   >
                     <span className="truncate">{src.title}</span>
@@ -231,6 +232,7 @@ export default function PanelApp() {
   });
 
   const settingsRef = useRef<AppSettings>(DEFAULT_SETTINGS);
+  const settingsLoadedRef = useRef(false);
   const convsRef = useRef<Conversation[]>([]);
   const activeConvIdRef = useRef<string | null>(null);
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
@@ -275,6 +277,7 @@ export default function PanelApp() {
       };
       setSettings(normalized);
       settingsRef.current = normalized;
+      settingsLoadedRef.current = true;
     });
     invoke<AgyModelInfo[]>("list_agy_models_cmd")
       .then((list) => {
@@ -636,21 +639,26 @@ export default function PanelApp() {
     await invoke("save_settings", { settings: updated });
     setSettings(updated);
     settingsRef.current = updated;
+    settingsLoadedRef.current = true;
     showToast("✓ 設定已儲存");
   };
 
   const handleQuickSelectModel = async (modelId: string) => {
     setShowModelMenu(false);
+    if (!settingsLoadedRef.current) return;
+    const base = settingsRef.current;
     const updated: AppSettings =
       activeEngine === "agy"
-        ? { ...settings, agyModel: modelId }
-        : { ...settings, model: modelId };
+        ? { ...base, agyModel: modelId }
+        : { ...base, model: modelId };
     await handleSaveSettings(updated);
   };
 
   const handleSwitchMode = async (mode: "agy" | "api" | "web") => {
-    const next: AppSettings = { ...settings, defaultMode: mode };
-    await handleSaveSettings(next);
+    if (settingsLoadedRef.current) {
+      const next: AppSettings = { ...settingsRef.current, defaultMode: mode };
+      await handleSaveSettings(next);
+    }
     if (mode === "web") {
       handleOpenGeminiBrowser();
     } else {
@@ -663,14 +671,18 @@ export default function PanelApp() {
   };
 
   const handleToggleAlwaysOnTop = async () => {
-    const next = { ...settings, alwaysOnTop: !settings.alwaysOnTop };
+    if (!settingsLoadedRef.current) return;
+    const base = settingsRef.current;
+    const next = { ...base, alwaysOnTop: !base.alwaysOnTop };
     await handleSaveSettings(next);
   };
 
   const handleToggleGrounding = async () => {
+    if (!settingsLoadedRef.current) return;
+    const base = settingsRef.current;
     const next = {
-      ...settings,
-      enableSearchGrounding: !settings.enableSearchGrounding,
+      ...base,
+      enableSearchGrounding: !base.enableSearchGrounding,
     };
     await handleSaveSettings(next);
   };
@@ -689,6 +701,11 @@ export default function PanelApp() {
 
   const handleComposerSend = () => {
     if (streaming) {
+      if (pendingChunkRef.current.rafId !== null) {
+        cancelAnimationFrame(pendingChunkRef.current.rafId);
+        flushBufferedChunk();
+      }
+      activeStreamRef.current = null;
       invoke("cancel_gemini_stream");
       setStreamingMsgId(null);
       setStreamStatusHint(null);
@@ -700,6 +717,22 @@ export default function PanelApp() {
     setPendingImages([]);
     sendTurn(txt, imgs, false);
   };
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        if (lightboxImg) {
+          setLightboxImg(null);
+        } else if (showModelMenu) {
+          setShowModelMenu(false);
+        } else if (showHistory) {
+          setShowHistory(false);
+        }
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [lightboxImg, showModelMenu, showHistory]);
 
   const handlePasteInComposer = (
     e: React.ClipboardEvent<HTMLTextAreaElement>
@@ -1078,10 +1111,20 @@ export default function PanelApp() {
                 <div className="grid grid-cols-2 gap-2">
                   <button
                     onClick={() => handleOpenGeminiBrowser()}
+                    title={
+                      settings.webHotkey
+                        ? `直接開啟獨立小視窗（全域快捷鍵 ${settings.webHotkey}）`
+                        : "開啟獨立小視窗"
+                    }
                     className="flex items-center justify-center gap-1.5 py-2 px-3 rounded-xl bg-white/[0.04] hover:bg-white/[0.08] border border-white/[0.08] text-purple-200 text-xs transition-colors cursor-pointer"
                   >
                     <Globe className="w-3.5 h-3.5 text-purple-400" />
                     <span>Gemini 小視窗</span>
+                    {settings.webHotkey && (
+                      <kbd className="px-1 py-0.2 rounded bg-black/30 text-[9.5px] font-mono text-purple-300">
+                        {settings.webHotkey}
+                      </kbd>
+                    )}
                   </button>
                   <button
                     onClick={() => setShowSettings(true)}
@@ -1191,6 +1234,12 @@ export default function PanelApp() {
           >
             {streaming ? <Square className="w-4 h-4" /> : <Send className="w-4 h-4" />}
           </button>
+        </div>
+        <div className="flex items-center justify-between px-1 text-[10px] text-slate-500">
+          <span>Enter 送出 · Shift+Enter 換行 · Ctrl+V 貼圖</span>
+          {pendingImages.length > 0 && (
+            <span className="text-[#8ab4f8]">已夾帶 {pendingImages.length} 張截圖</span>
+          )}
         </div>
       </div>
 

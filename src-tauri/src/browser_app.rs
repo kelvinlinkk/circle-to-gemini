@@ -5,6 +5,8 @@ use std::process::Command;
 use std::sync::atomic::AtomicIsize;
 use std::sync::OnceLock;
 use std::time::Duration;
+use tauri::AppHandle;
+use tauri_plugin_opener::OpenerExt;
 
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
@@ -386,9 +388,69 @@ fn percent_encode_query(s: &str) -> String {
     out
 }
 
+pub fn validate_external_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("網址不可為空".to_string());
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return Err("網址包含無效的控制字元".to_string());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if !(lower.starts_with("https://") || lower.starts_with("http://") || lower.starts_with("mailto:")) {
+        return Err("為保護系統安全，僅允許開啟 https://、http:// 或 mailto: 連結".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Safely opens an external URL via Chromium `--app` side window or `tauri-plugin-opener`
+/// (NEVER executes shell `cmd /C start`).
+pub fn open_url_with_fallback(
+    app: &AppHandle,
+    raw_url: &str,
+    side_window: bool,
+) -> Result<(), String> {
+    let target_url = validate_external_url(raw_url)?;
+    let is_http = target_url.to_ascii_lowercase().starts_with("http");
+
+    if side_window && is_http {
+        if let Some(exe) = find_chromium_browser() {
+            let url_clone = target_url.clone();
+            std::thread::spawn(move || {
+                #[cfg(target_os = "windows")]
+                {
+                    let before_hwnds = win_helpers::list_chromium_app_hwnds();
+                    let _ = Command::new(&exe)
+                        .arg(format!("--app={url_clone}"))
+                        .arg("--new-window")
+                        .arg("--window-size=620,840")
+                        .spawn();
+
+                    for _ in 0..35 {
+                        std::thread::sleep(Duration::from_millis(160));
+                        if let Some((h, title)) =
+                            win_helpers::find_new_google_app_window(&before_hwnds)
+                        {
+                            log_line(&format!("side_url: opened '{title}'"));
+                            win_helpers::dock_and_focus_window(h, true);
+                            break;
+                        }
+                    }
+                }
+            });
+            return Ok(());
+        }
+    }
+
+    app.opener()
+        .open_url(target_url, None::<&str>)
+        .map_err(|e| format!("開啟外部連結失敗: {e}"))
+}
+
 /// Opens web text search or web visual search in a compact Chromium side window
-/// docked on the right side of the current monitor.
+/// docked on the right side of the current monitor, or falls back to `tauri-plugin-opener`.
 pub fn open_google_search_app(
+    app: &AppHandle,
     image_data_url: Option<String>,
     query: Option<String>,
 ) -> Result<(), String> {
@@ -420,6 +482,12 @@ pub fn open_google_search_app(
     };
 
     let browser_exe = find_chromium_browser();
+    if browser_exe.is_none() {
+        return app
+            .opener()
+            .open_url(target_url, None::<&str>)
+            .map_err(|e| format!("開啟搜尋網頁失敗: {e}"));
+    }
 
     std::thread::spawn(move || {
         #[cfg(target_os = "windows")]
@@ -454,11 +522,6 @@ pub fn open_google_search_app(
                         win_helpers::send_ctrl_v();
                     }
                 }
-            } else {
-                let mut cmd = Command::new("cmd");
-                cmd.args(["/C", "start", "", &target_url]);
-                cmd.creation_flags(CREATE_NO_WINDOW);
-                let _ = cmd.spawn();
             }
         }
     });
