@@ -220,26 +220,151 @@ fn extract_email_or_phone(text: &str) -> (Option<String>, Option<String>) {
     (email, phone)
 }
 
-fn parse_two_nums_after(s: &str, sep: char) -> Option<(u32, u32, usize)> {
-    let idx = s.find(sep)?;
-    let left_digits: String = s[..idx]
-        .chars()
-        .rev()
-        .take_while(|c| c.is_ascii_digit())
-        .collect::<String>()
-        .chars()
-        .rev()
-        .collect();
-    let right_digits: String = s[idx + sep.len_utf8()..]
-        .chars()
-        .take_while(|c| c.is_ascii_digit())
-        .collect();
-    if left_digits.is_empty() || right_digits.is_empty() {
-        return None;
+fn is_cjk_char(c: char) -> bool {
+    ('\u{3001}'..='\u{30FF}').contains(&c)
+        || ('\u{4E00}'..='\u{9FFF}').contains(&c)
+        || ('\u{FF01}'..='\u{FFEF}').contains(&c)
+}
+
+fn is_cjk_date_unit_char(c: char) -> bool {
+    matches!(
+        c,
+        '年' | '月' | '日' | '號' | '時' | '分' | '點' | '半' | '秒' | '元' | '週' | '周'
+    )
+}
+
+fn is_cjk_adjacent_punct(c: char) -> bool {
+    matches!(c, ':' | '：' | '(' | ')' | '（' | '）' | '~' | '～')
+}
+
+fn normalize_ocr_line(line: &str) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    let mut out: Vec<char> = Vec::with_capacity(chars.len());
+    let mut i = 0usize;
+    let mut space_dropped_just_now = false;
+    let mut dropped_before_last_sep = false;
+
+    while i < chars.len() {
+        if chars[i].is_whitespace() {
+            let mut j = i + 1;
+            while j < chars.len() && chars[j].is_whitespace() {
+                j += 1;
+            }
+            let prev = out.last().copied();
+            let next = chars.get(j).copied();
+
+            let drop = match (prev, next) {
+                (None, _) | (_, None) => true,
+                (Some(p), Some(n)) => {
+                    let next_after_n = chars[j + 1..].iter().copied().find(|c| !c.is_whitespace());
+                    let prev_before_p = out.iter().rev().nth(1).copied();
+
+                    if is_cjk_char(p) && is_cjk_char(n) {
+                        true
+                    } else if (p.is_ascii_digit() && is_cjk_date_unit_char(n))
+                        || (is_cjk_date_unit_char(p) && n.is_ascii_digit())
+                    {
+                        true
+                    } else if (is_cjk_char(p) && is_cjk_adjacent_punct(n))
+                        || (is_cjk_adjacent_punct(p) && is_cjk_char(n))
+                    {
+                        true
+                    } else if matches!(n, '/' | ':' | '：')
+                        && p.is_ascii_digit()
+                        && next_after_n.is_some_and(|c| c.is_ascii_digit())
+                    {
+                        true
+                    } else if matches!(p, '/' | ':' | '：')
+                        && n.is_ascii_digit()
+                        && prev_before_p.is_some_and(|c| c.is_ascii_digit())
+                    {
+                        true
+                    } else if matches!(n, '.' | '-')
+                        && p.is_ascii_digit()
+                        && next_after_n.is_some_and(|c| c.is_ascii_digit())
+                    {
+                        true
+                    } else if matches!(p, '.' | '-')
+                        && n.is_ascii_digit()
+                        && dropped_before_last_sep
+                    {
+                        true
+                    } else {
+                        false
+                    }
+                }
+            };
+
+            if drop {
+                space_dropped_just_now = true;
+            } else {
+                out.push(' ');
+                space_dropped_just_now = false;
+                dropped_before_last_sep = false;
+            }
+            i = j;
+        } else {
+            let ch = chars[i];
+            dropped_before_last_sep = matches!(ch, '.' | '-') && space_dropped_just_now;
+            space_dropped_just_now = false;
+            out.push(ch);
+            i += 1;
+        }
     }
-    let a = left_digits.parse::<u32>().ok()?;
-    let b = right_digits.parse::<u32>().ok()?;
-    Some((a, b, idx + sep.len_utf8() + right_digits.len()))
+
+    out.into_iter().collect()
+}
+
+fn normalize_ocr_text(raw: &str) -> String {
+    raw.split('\n')
+        .map(normalize_ocr_line)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn is_leap_year(year: i32) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+}
+
+fn days_in_month(year: i32, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year(year) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+fn is_valid_ymd(year: i32, month: u32, day: u32) -> bool {
+    (2000..=2099).contains(&year)
+        && (1..=12).contains(&month)
+        && day >= 1
+        && day <= days_in_month(year, month)
+}
+
+fn next_day_ymd(year: i32, month: u32, day: u32) -> (i32, u32, u32) {
+    let dim = days_in_month(year, month).max(28);
+    if day < dim {
+        (year, month, day + 1)
+    } else if month < 12 {
+        (year, month + 1, 1)
+    } else {
+        (year + 1, 1, 1)
+    }
+}
+
+fn format_ics_date(year: i32, month: u32, day: u32) -> String {
+    format!("{year:04}{month:02}{day:02}")
+}
+
+fn format_ics_dt(year: i32, month: u32, day: u32, hour: u32, min: u32) -> String {
+    format!("{year:04}{month:02}{day:02}T{hour:02}{min:02}00")
 }
 
 #[derive(Debug, Clone)]
@@ -248,115 +373,760 @@ struct ParsedSchedule {
     year: i32,
     month: u32,
     day: u32,
+    has_time: bool,
     start_hour: u32,
     start_min: u32,
+    end_hour: u32,
+    end_min: u32,
     location: String,
+}
+
+fn is_offset_in_url(text: &str, offset: usize) -> bool {
+    let before = &text[..offset];
+    let tok_start = before
+        .rfind(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\'' | '(' | '['))
+        .map(|i| i + 1)
+        .unwrap_or(0);
+    let after = &text[offset..];
+    let tok_end = after
+        .find(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\'' | ')' | ']'))
+        .map(|i| offset + i)
+        .unwrap_or(text.len());
+    let token = text[tok_start..tok_end].to_ascii_lowercase();
+    token.starts_with("http://")
+        || token.starts_with("https://")
+        || token.starts_with("www.")
+        || token.starts_with("github.com/")
+        || token.starts_with("arxiv:")
+}
+
+fn trailing_digits(s: &str) -> &str {
+    let mut start = s.len();
+    for (idx, ch) in s.char_indices().rev() {
+        if ch.is_ascii_digit() {
+            start = idx;
+        } else {
+            break;
+        }
+    }
+    &s[start..]
+}
+
+fn leading_digits(s: &str) -> &str {
+    let mut end = 0usize;
+    for (idx, ch) in s.char_indices() {
+        if ch.is_ascii_digit() {
+            end = idx + ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    &s[..end]
+}
+
+fn has_schedule_date_cue(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    const CUES: &[&str] = &[
+        "週", "周", "星期", "禮拜", "(一)", "(二)", "(三)", "(四)", "(五)", "(六)", "(日)",
+        "（一）", "（二）", "（三）", "（四）", "（五）", "（六）", "（日）", "mon", "tue",
+        "wed", "thu", "fri", "sat", "sun", "考", "交", "作業", "報告", "面試", "會議", "活動",
+        "截止", "deadline", "due", "時間", "日期", "地點", "報名", "聚餐", "提醒", "講座",
+        "演講", "發表", "行程", "日曆", "行事曆", "跨年", "連假", "休假", "開學", "放假",
+        "系烤", "咪挺", "meeting", "schedule", "exam", "quiz", "demo", "event", "pm", "am", ":",
+        "：", "點", "時",
+    ];
+    CUES.iter().any(|c| lower.contains(c))
+}
+
+fn line_slice_at(text: &str, offset: usize) -> &str {
+    let start = text[..offset].rfind('\n').map(|i| i + 1).unwrap_or(0);
+    let end = text[offset..]
+        .find('\n')
+        .map(|i| offset + i)
+        .unwrap_or(text.len());
+    &text[start..end]
+}
+
+fn parse_english_month_name(word_lower: &str) -> Option<u32> {
+    match word_lower {
+        "jan" | "january" => Some(1),
+        "feb" | "february" => Some(2),
+        "mar" | "march" => Some(3),
+        "apr" | "april" => Some(4),
+        "may" => Some(5),
+        "jun" | "june" => Some(6),
+        "jul" | "july" => Some(7),
+        "aug" | "august" => Some(8),
+        "sep" | "sept" | "september" => Some(9),
+        "oct" | "october" => Some(10),
+        "nov" | "november" => Some(11),
+        "dec" | "december" => Some(12),
+        _ => None,
+    }
+}
+
+fn strip_ordinal_suffix(s: &str) -> (&str, bool) {
+    let lower = s.to_ascii_lowercase();
+    for suf in ["st", "nd", "rd", "th"] {
+        if lower.starts_with(suf) {
+            let after = &s[suf.len()..];
+            if !after.chars().next().is_some_and(|c| c.is_ascii_alphanumeric()) {
+                return (after, true);
+            }
+        }
+    }
+    (s, false)
+}
+
+fn extract_english_month_date(text: &str, cur_y: i32) -> Option<(i32, u32, u32)> {
+    let has_cue = has_schedule_date_cue(text);
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if !bytes[i].is_ascii_alphabetic() {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+            i += 1;
+        }
+        let word = &text[start..i];
+        let lower = word.to_ascii_lowercase();
+        let Some(month) = parse_english_month_name(&lower) else {
+            continue;
+        };
+
+        // Pattern A: "Dec 15, 2026" / "Dec. 15" / "December 5th"
+        let mut after = &text[i..];
+        if let Some(stripped) = after.strip_prefix('.') {
+            after = stripped;
+        }
+        let after_ws = after.trim_start_matches([' ', '\t']);
+        let day_str = leading_digits(after_ws);
+        if (1..=2).contains(&day_str.len()) {
+            let mut rest = &after_ws[day_str.len()..];
+            let (rest_after_ord, has_ord) = strip_ordinal_suffix(rest);
+            rest = rest_after_ord;
+            let day_next_ok = !rest.chars().next().is_some_and(|c| {
+                c.is_ascii_alphanumeric() || matches!(c, '.' | '/' | ':' | '%')
+            });
+            if day_next_ok {
+                if let Ok(day) = day_str.parse::<u32>() {
+                    let mut year = cur_y;
+                    let mut has_explicit_year = false;
+                    let trimmed_comma = rest.trim_start_matches([' ', '\t']);
+                    let after_comma = if let Some(c) = trimmed_comma.strip_prefix(',') {
+                        c.trim_start_matches([' ', '\t'])
+                    } else {
+                        trimmed_comma
+                    };
+                    let y_str = leading_digits(after_comma);
+                    if y_str.len() == 4 {
+                        if let Ok(y) = y_str.parse::<i32>() {
+                            if (2020..=2049).contains(&y) {
+                                year = y;
+                                has_explicit_year = true;
+                            }
+                        }
+                    }
+
+                    // Guard lowercase "may 1" prose unless capitalized, explicit year, ordinal, or >=2 digit / cue
+                    let is_safe_may = lower != "may"
+                        || word.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+                        || has_explicit_year
+                        || has_ord
+                        || trimmed_comma.starts_with(',')
+                        || has_cue;
+
+                    if is_safe_may && is_valid_ymd(year, month, day) {
+                        return Some((year, month, day));
+                    }
+                }
+            }
+        }
+
+        // Pattern B: "20 Nov" / "5th Dec 2026"
+        let before = text[..start].trim_end_matches([' ', '\t']);
+        let (before_no_ord, has_ord_b) = {
+            let bl = before.to_ascii_lowercase();
+            let mut found = (before, false);
+            for suf in ["st", "nd", "rd", "th"] {
+                if bl.ends_with(suf) {
+                    let cut = &before[..before.len() - suf.len()];
+                    if cut.chars().last().is_some_and(|c| c.is_ascii_digit()) {
+                        found = (cut, true);
+                        break;
+                    }
+                }
+            }
+            found
+        };
+        let b_day_str = trailing_digits(before_no_ord);
+        if (1..=2).contains(&b_day_str.len()) {
+            let before_day = &before_no_ord[..before_no_ord.len() - b_day_str.len()];
+            let day_prev_ok = !before_day
+                .chars()
+                .last()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '/' | ':' | '$'));
+            if day_prev_ok {
+                if let Ok(day) = b_day_str.parse::<u32>() {
+                    let mut year = cur_y;
+                    let mut has_explicit_year = false;
+                    let mut after_m = &text[i..];
+                    if let Some(stripped) = after_m.strip_prefix('.') {
+                        after_m = stripped;
+                    }
+                    let after_m_trim = after_m.trim_start_matches([' ', '\t', ',']);
+                    let y_str = leading_digits(after_m_trim);
+                    if y_str.len() == 4 {
+                        if let Ok(y) = y_str.parse::<i32>() {
+                            if (2020..=2049).contains(&y) {
+                                year = y;
+                                has_explicit_year = true;
+                            }
+                        }
+                    }
+
+                    let is_safe_may = lower != "may"
+                        || word.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+                        || has_explicit_year
+                        || has_ord_b
+                        || has_cue;
+
+                    if is_safe_may && is_valid_ymd(year, month, day) {
+                        return Some((year, month, day));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_date_ymd(text: &str, cur_y: i32) -> Option<(i32, u32, u32)> {
+    // 1. Full YYYY/MM/DD, YYYY-MM-DD, YYYY.MM.DD across ALL separator occurrences
+    for sep in ['/', '-', '.'] {
+        for (idx, _) in text.match_indices(sep) {
+            if is_offset_in_url(text, idx) {
+                continue;
+            }
+            let left = &text[..idx];
+            let y_str = trailing_digits(left);
+            if y_str.len() != 4 {
+                continue;
+            }
+            let Ok(y) = y_str.parse::<i32>() else {
+                continue;
+            };
+            if !(2020..=2049).contains(&y) {
+                continue;
+            }
+            let after_first = &text[idx + 1..];
+            let m_str = leading_digits(after_first);
+            if !(1..=2).contains(&m_str.len()) {
+                continue;
+            }
+            let after_m = &after_first[m_str.len()..];
+            if !after_m.starts_with(sep) {
+                continue;
+            }
+            let after_second = &after_m[1..];
+            let d_str = leading_digits(after_second);
+            if !(1..=2).contains(&d_str.len()) {
+                continue;
+            }
+            // Reject chained dotted numbers like 2026.1.2.3
+            let after_d = &after_second[d_str.len()..];
+            if sep == '.' && after_d.starts_with('.') {
+                continue;
+            }
+            if let (Ok(m), Ok(d)) = (m_str.parse::<u32>(), d_str.parse::<u32>()) {
+                if is_valid_ymd(y, m, d) {
+                    return Some((y, m, d));
+                }
+            }
+        }
+    }
+
+    // 2. ROC (民國) numeric dates: 115/12/05, 115.12.05, 115-12-05
+    for sep in ['/', '-', '.'] {
+        for (idx, _) in text.match_indices(sep) {
+            if is_offset_in_url(text, idx) {
+                continue;
+            }
+            let left = &text[..idx];
+            let y_str = trailing_digits(left);
+            if y_str.len() != 3 {
+                continue;
+            }
+            let before_y = &left[..left.len() - y_str.len()];
+            if before_y
+                .chars()
+                .last()
+                .is_some_and(|c| c == '.' || c == '/' || c.is_ascii_digit())
+            {
+                continue;
+            }
+            let Ok(roc) = y_str.parse::<i32>() else {
+                continue;
+            };
+            if !(100..=140).contains(&roc) {
+                continue;
+            }
+            let after_first = &text[idx + 1..];
+            let m_str = leading_digits(after_first);
+            if !(1..=2).contains(&m_str.len()) {
+                continue;
+            }
+            let after_m = &after_first[m_str.len()..];
+            if !after_m.starts_with(sep) {
+                continue;
+            }
+            let after_second = &after_m[1..];
+            let d_str = leading_digits(after_second);
+            if !(1..=2).contains(&d_str.len()) {
+                continue;
+            }
+            let after_d = &after_second[d_str.len()..];
+            if sep == '.' && after_d.starts_with('.') {
+                continue;
+            }
+            if let (Ok(m), Ok(d)) = (m_str.parse::<u32>(), d_str.parse::<u32>()) {
+                let y = roc + 1911;
+                if is_valid_ymd(y, m, d) {
+                    return Some((y, m, d));
+                }
+            }
+        }
+    }
+
+    // 3. Chinese date pattern across ALL '月' occurrences: e.g. "2026年12月5日", "民國115年12月5號", "12月5日"
+    for (m_pos, _) in text.match_indices('月') {
+        let before_m = &text[..m_pos];
+        let m_str = trailing_digits(before_m);
+        let after_m = &text[m_pos + '月'.len_utf8()..];
+        let d_str = leading_digits(after_m);
+        if !(1..=2).contains(&m_str.len()) || !(1..=2).contains(&d_str.len()) {
+            continue;
+        }
+        let Ok(m) = m_str.parse::<u32>() else {
+            continue;
+        };
+        let Ok(d) = d_str.parse::<u32>() else {
+            continue;
+        };
+
+        let before_m_digits = before_m[..before_m.len() - m_str.len()].trim_end();
+        let mut year = cur_y;
+        if let Some(without_y_char) = before_m_digits.strip_suffix('年') {
+            let y_str = trailing_digits(without_y_char);
+            if let Ok(y_raw) = y_str.parse::<i32>() {
+                if (2020..=2049).contains(&y_raw) {
+                    year = y_raw;
+                } else if (100..=140).contains(&y_raw) {
+                    year = y_raw + 1911;
+                }
+            }
+        }
+
+        if is_valid_ymd(year, m, d) {
+            return Some((year, m, d));
+        }
+    }
+
+    // 4. English month name dates: "Dec 15, 2026", "20 Nov"
+    if let Some(ymd) = extract_english_month_date(text, cur_y) {
+        return Some(ymd);
+    }
+
+    // 5. Short numeric dates: MM/DD, MM-DD, MM.DD
+    let has_cue = has_schedule_date_cue(text);
+    for sep in ['/', '-', '.'] {
+        for (idx, _) in text.match_indices(sep) {
+            if is_offset_in_url(text, idx) {
+                continue;
+            }
+            let left = &text[..idx];
+            let m_str = trailing_digits(left);
+            let after_sep = &text[idx + 1..];
+            let d_str = leading_digits(after_sep);
+            if !(1..=2).contains(&m_str.len()) || !(1..=2).contains(&d_str.len()) {
+                continue;
+            }
+
+            let before_m = &left[..left.len() - m_str.len()];
+            let after_d = &after_sep[d_str.len()..];
+
+            // Reject chained separators / versions / currency / units
+            if before_m
+                .chars()
+                .last()
+                .is_some_and(|c| matches!(c, 'v' | 'V' | '$' | '¥' | '￥' | '€' | '.' | '/'))
+            {
+                continue;
+            }
+            if after_d
+                .chars()
+                .next()
+                .is_some_and(|c| matches!(c, '/' | '.' | '%' | '°'))
+            {
+                continue;
+            }
+
+            let Ok(m) = m_str.parse::<u32>() else {
+                continue;
+            };
+            let Ok(d) = d_str.parse::<u32>() else {
+                continue;
+            };
+            if !is_valid_ymd(cur_y, m, d) {
+                continue;
+            }
+
+            let after_d_trim = after_d.trim_start();
+            let before_m_lower = before_m.to_ascii_lowercase();
+            let line_lower = line_slice_at(text, idx).to_ascii_lowercase();
+
+            if line_lower.contains("nt$")
+                || line_lower.contains("us$")
+                || line_lower.contains("twd")
+                || line_lower.contains("usd")
+                || line_lower.contains('$')
+                || line_lower.contains('¥')
+                || line_lower.contains('￥')
+                || line_lower.contains('€')
+                || before_m_lower.trim_end().ends_with("ip:")
+                || before_m_lower.trim_end().ends_with("ip：")
+            {
+                continue;
+            }
+
+            match sep {
+                '/' => {
+                    let is_score_or_fraction = !has_cue
+                        && ((m == d && m <= 10)
+                            || (m_str.len() == 1
+                                && d_str.len() == 1
+                                && matches!(
+                                    (m, d),
+                                    (1, 2)
+                                        | (1, 3)
+                                        | (1, 4)
+                                        | (2, 3)
+                                        | (3, 4)
+                                        | (1, 5)
+                                        | (2, 5)
+                                        | (3, 5)
+                                        | (4, 5)
+                                ))
+                            || after_d_trim.starts_with('分')
+                            || after_d_trim.starts_with('題')
+                            || after_d_trim.starts_with('頁')
+                            || after_d_trim.starts_with("顆星")
+                            || after_d_trim.to_ascii_lowercase().starts_with("star"));
+                    if !is_score_or_fraction {
+                        return Some((cur_y, m, d));
+                    }
+                }
+                '-' => {
+                    if has_cue || (m_str.len() == 2 && d_str.len() == 2) {
+                        return Some((cur_y, m, d));
+                    }
+                }
+                '.' => {
+                    let has_unit_suffix = ["元", "kg", "g", "mg", "cm", "mm", "km", "px", "pt", "ms", "hz", "gb", "mb"]
+                        .iter()
+                        .any(|u| after_d_trim.to_ascii_lowercase().starts_with(u));
+                    let looks_like_money_or_eq = line_lower.contains('元')
+                        || (!has_cue && line_lower.contains('='));
+                    if !has_unit_suffix
+                        && !looks_like_money_or_eq
+                        && (has_cue || (m_str.len() == 2 && d_str.len() == 2))
+                    {
+                        return Some((cur_y, m, d));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    None
+}
+
+fn adjust_hour_for_period(hour: u32, prefix: &str, suffix: &str) -> u32 {
+    let pref_tail: String = prefix
+        .chars()
+        .rev()
+        .take(12)
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
+    let suf_lower = suffix.trim_start().to_ascii_lowercase();
+    let is_pm = suf_lower.starts_with("pm")
+        || suf_lower.starts_with("p.m")
+        || pref_tail.contains("下午")
+        || pref_tail.contains("晚上")
+        || pref_tail.contains("傍晚")
+        || pref_tail.contains("夜間")
+        || (pref_tail.contains("中午") && hour >= 1 && hour <= 6);
+    let is_am = suf_lower.starts_with("am")
+        || suf_lower.starts_with("a.m")
+        || pref_tail.contains("上午")
+        || pref_tail.contains("早上")
+        || pref_tail.contains("凌晨");
+
+    if is_pm && hour >= 1 && hour < 12 {
+        hour + 12
+    } else if is_am && hour == 12 {
+        0
+    } else {
+        hour
+    }
+}
+
+fn parse_colon_time_at(slice: &str) -> Option<(u32, u32, usize)> {
+    // Expects optional whitespace, 1-2 digit hour, ':' or '：', 2-digit minute at start of slice
+    let trimmed_len = slice.len() - slice.trim_start().len();
+    let s = &slice[trimmed_len..];
+    let h_str = leading_digits(s);
+    if !(1..=2).contains(&h_str.len()) {
+        return None;
+    }
+    let after_h = &s[h_str.len()..];
+    let sep_len = if after_h.starts_with(':') {
+        1
+    } else if after_h.starts_with('：') {
+        '：'.len_utf8()
+    } else {
+        return None;
+    };
+    let after_sep = &after_h[sep_len..];
+    let m_str = leading_digits(after_sep);
+    if m_str.len() != 2 {
+        return None;
+    }
+    let h = h_str.parse::<u32>().ok()?;
+    let m = m_str.parse::<u32>().ok()?;
+    if h > 23 || m > 59 {
+        return None;
+    }
+    let consumed = trimmed_len + h_str.len() + sep_len + m_str.len();
+    Some((h, m, consumed))
+}
+
+fn extract_time_range(text: &str) -> Option<(u32, u32, u32, u32)> {
+    // 1. Scan ALL ':' and '：' occurrences (skipping URLs)
+    for sep in [':', '：'] {
+        let sep_len = sep.len_utf8();
+        for (idx, _) in text.match_indices(sep) {
+            if is_offset_in_url(text, idx) {
+                continue;
+            }
+            let left = &text[..idx];
+            let h_str = trailing_digits(left);
+            let after_sep = &text[idx + sep_len..];
+            let m_str = leading_digits(after_sep);
+            if !(1..=2).contains(&h_str.len()) || m_str.len() != 2 {
+                continue;
+            }
+            let after_m = &after_sep[m_str.len()..];
+            if after_m.chars().next().is_some_and(|c| c.is_ascii_digit() || c == ':') {
+                continue;
+            }
+            let (Ok(raw_h), Ok(m)) = (h_str.parse::<u32>(), m_str.parse::<u32>()) else {
+                continue;
+            };
+            if raw_h > 23 || m > 59 {
+                continue;
+            }
+
+            let prefix = &left[..left.len() - h_str.len()];
+            let start_h = adjust_hour_for_period(raw_h, prefix, after_m);
+            let start_m = m;
+
+            // Check optional time range separator after optional am/pm
+            let mut range_scan = after_m.trim_start();
+            let lower_scan = range_scan.to_ascii_lowercase();
+            for marker in ["p.m.", "a.m.", "pm", "am"] {
+                if lower_scan.starts_with(marker) {
+                    range_scan = range_scan[marker.len()..].trim_start();
+                    break;
+                }
+            }
+            let mut end_hm = None;
+            for rsep in ["-", "~", "～", "—", "至", "到"] {
+                if let Some(after_rsep) = range_scan.strip_prefix(rsep) {
+                    if let Some((eh_raw, em, e_adv)) = parse_colon_time_at(after_rsep) {
+                        let eh = adjust_hour_for_period(eh_raw, after_rsep, &after_rsep[e_adv..]);
+                        let eh_adj = if eh < start_h && start_h >= 12 && eh < 12 {
+                            eh + 12
+                        } else {
+                            eh
+                        };
+                        end_hm = Some((eh_adj, em));
+                    }
+                    break;
+                }
+            }
+
+            let (end_h, end_m) = end_hm.unwrap_or(((start_h + 1).min(23), start_m));
+            return Some((start_h, start_m, end_h, end_m));
+        }
+    }
+
+    // 2. Chinese clock time: e.g. "下午2點30分", "晚上7點半", "14時30分", "上午9點"
+    for tok in ['點', '時'] {
+        let tok_len = tok.len_utf8();
+        for (idx, _) in text.match_indices(tok) {
+            let left = &text[..idx];
+            let h_str = trailing_digits(left);
+            if !(1..=2).contains(&h_str.len()) {
+                continue;
+            }
+            let Ok(raw_h) = h_str.parse::<u32>() else {
+                continue;
+            };
+            if raw_h > 23 {
+                continue;
+            }
+            let prefix = &left[..left.len() - h_str.len()];
+            // Guard against duration like "2小時" or "3點鐘"? "2小時" has '小' before '時'!
+            if tok == '時' && prefix.ends_with('小') {
+                continue;
+            }
+            let after = &text[idx + tok_len..];
+            let (min, has_explicit_time_cue) = if after.starts_with('半') {
+                (30, true)
+            } else {
+                let m_str = leading_digits(after);
+                if (1..=2).contains(&m_str.len()) {
+                    if let Ok(mv) = m_str.parse::<u32>() {
+                        if mv <= 59 {
+                            (mv, true)
+                        } else {
+                            (0, false)
+                        }
+                    } else {
+                        (0, false)
+                    }
+                } else {
+                    let has_period = ["上午", "下午", "晚上", "早上", "中午", "凌晨"]
+                        .iter()
+                        .any(|p| prefix.ends_with(p));
+                    (0, has_period || tok == '時')
+                }
+            };
+            if !has_explicit_time_cue {
+                continue;
+            }
+            let start_h = adjust_hour_for_period(raw_h, prefix, after);
+            let end_h = (start_h + 1).min(23);
+            return Some((start_h, min, end_h, min));
+        }
+    }
+
+    // 3. English "3pm" / "10 am"
+    let lower = text.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    for (idx, ch) in bytes.iter().enumerate() {
+        if !ch.is_ascii_digit() {
+            continue;
+        }
+        if idx > 0 && bytes[idx - 1].is_ascii_alphanumeric() {
+            continue;
+        }
+        let h_str = leading_digits(&lower[idx..]);
+        if !(1..=2).contains(&h_str.len()) {
+            continue;
+        }
+        let after = lower[idx + h_str.len()..].trim_start_matches([' ', '\t']);
+        let (is_pm, is_am, tag_len) = if after.starts_with("pm") {
+            (true, false, 2)
+        } else if after.starts_with("am") {
+            (false, true, 2)
+        } else {
+            continue;
+        };
+        if after[tag_len..]
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric())
+        {
+            continue;
+        }
+        if let Ok(raw_h) = h_str.parse::<u32>() {
+            if (1..=12).contains(&raw_h) {
+                let start_h = if is_pm && raw_h < 12 {
+                    raw_h + 12
+                } else if is_am && raw_h == 12 {
+                    0
+                } else {
+                    raw_h
+                };
+                return Some((start_h, 0, (start_h + 1).min(23), 0));
+            }
+        }
+    }
+
+    None
+}
+
+fn is_pure_date_or_time_line(t: &str) -> bool {
+    let tl = t.to_lowercase();
+    if tl.starts_with("時間") || tl.starts_with("日期") || tl.starts_with("time") || tl.starts_with("date") {
+        return true;
+    }
+    let meaningful_chars = t
+        .chars()
+        .filter(|c| {
+            !c.is_whitespace()
+                && !c.is_ascii_digit()
+                && !matches!(
+                    c,
+                    '/' | '-' | '.' | ':' | '：' | '~' | '～' | '(' | ')' | '（' | '）' | ','
+                )
+        })
+        .collect::<String>();
+    if meaningful_chars.is_empty() {
+        return true;
+    }
+    let stripped = meaningful_chars
+        .replace("年", "")
+        .replace("月", "")
+        .replace("日", "")
+        .replace("號", "")
+        .replace("上午", "")
+        .replace("下午", "")
+        .replace("晚上", "")
+        .replace("週一", "")
+        .replace("週二", "")
+        .replace("週三", "")
+        .replace("週四", "")
+        .replace("週五", "")
+        .replace("週六", "")
+        .replace("週日", "")
+        .replace("am", "")
+        .replace("pm", "")
+        .replace("AM", "")
+        .replace("PM", "");
+    stripped.is_empty()
 }
 
 fn extract_schedule(text: &str) -> Option<ParsedSchedule> {
     let (cur_y, _cur_m, _cur_d) = current_local_ymd();
-    let mut found_date: Option<(i32, u32, u32)> = None;
+    let (year, month, day) = extract_date_ymd(text, cur_y)?;
 
-    // 1. YYYY/MM/DD or YYYY-MM-DD or MM/DD
-    for sep in ['/', '-'] {
-        let mut cursor = 0usize;
-        while cursor < text.len() {
-            let slice = &text[cursor..];
-            let Some((a, b, adv)) = parse_two_nums_after(slice, sep) else {
-                break;
-            };
-            let after_b = &slice[adv..];
-            if a >= 2020 && a <= 2039 && (1..=12).contains(&b) && after_b.starts_with(sep) {
-                let d_str: String = after_b[1..].chars().take_while(|c| c.is_ascii_digit()).collect();
-                if let Ok(d) = d_str.parse::<u32>() {
-                    if (1..=31).contains(&d) {
-                        found_date = Some((a as i32, b, d));
-                        break;
-                    }
-                }
-            } else if (1..=12).contains(&a) && (1..=31).contains(&b) {
-                // Verify context isn't a version number like "1.2" or score "10/10" without schedule hints
-                let lower = text.to_lowercase();
-                let has_schedule_cue = lower.contains("會議")
-                    || lower.contains("活動")
-                    || lower.contains("截止")
-                    || lower.contains("deadline")
-                    || lower.contains("時間")
-                    || lower.contains("地點")
-                    || lower.contains("meeting")
-                    || lower.contains("schedule")
-                    || lower.contains("報名")
-                    || lower.contains(':');
-                if has_schedule_cue {
-                    found_date = Some((cur_y, a, b));
-                    break;
-                }
-            }
-            cursor += adv.max(1);
-        }
-        if found_date.is_some() {
-            break;
-        }
-    }
-
-    // 2. Chinese date pattern: e.g. "2026年12月5日" or "12月5日"
-    if found_date.is_none() {
-        if let Some(m_pos) = text.find('月') {
-            let before_m = &text[..m_pos];
-            let m_digits: String = before_m
-                .chars()
-                .rev()
-                .take_while(|c| c.is_ascii_digit())
-                .collect::<String>()
-                .chars()
-                .rev()
-                .collect();
-            let after_m = &text[m_pos + '月'.len_utf8()..];
-            let d_digits: String = after_m.chars().take_while(|c| c.is_ascii_digit()).collect();
-            if let (Ok(m), Ok(d)) = (m_digits.parse::<u32>(), d_digits.parse::<u32>()) {
-                if (1..=12).contains(&m) && (1..=31).contains(&d) {
-                    let mut year = cur_y;
-                    if let Some(y_pos) = before_m.rfind('年') {
-                        let y_digits: String = before_m[..y_pos]
-                            .chars()
-                            .rev()
-                            .take_while(|c| c.is_ascii_digit())
-                            .collect::<String>()
-                            .chars()
-                            .rev()
-                            .collect();
-                        if let Ok(y) = y_digits.parse::<i32>() {
-                            if (2020..=2039).contains(&y) {
-                                year = y;
-                            }
-                        }
-                    }
-                    found_date = Some((year, m, d));
-                }
-            }
-        }
-    }
-
-    let (year, month, day) = found_date?;
-
-    // Extract time HH:MM
-    let mut start_hour = 9u32;
-    let mut start_min = 0u32;
-    if let Some((h, m, adv)) = parse_two_nums_after(text, ':') {
-        if h <= 23 && m <= 59 {
-            start_hour = h;
-            start_min = m;
-            let tail_lower = text[adv..].trim_start().to_ascii_lowercase();
-            let prefix_lower = text[..text.find(':').unwrap_or(0)].to_lowercase();
-            if (tail_lower.starts_with("pm") || prefix_lower.ends_with("下午")) && start_hour < 12
-            {
-                start_hour += 12;
-            }
-        }
-    }
+    let (has_time, start_hour, start_min, end_hour, end_min) = match extract_time_range(text) {
+        Some((sh, sm, eh, em)) => (true, sh, sm, eh, em),
+        None => (false, 9, 0, 10, 0),
+    };
 
     // Extract title & optional location
     let mut title = String::new();
+    let mut fallback_title = String::new();
     let mut location = String::new();
     for line in text.lines() {
         let t = line.trim();
@@ -370,14 +1140,32 @@ fn extract_schedule(text: &str) -> Option<ParsedSchedule> {
             location = t
                 .trim_start_matches("地點")
                 .trim_start_matches("Location")
+                .trim_start_matches("location")
                 .trim_start_matches(':')
                 .trim_start_matches('：')
                 .trim()
                 .to_string();
             continue;
         }
-        if title.is_empty() && t.chars().count() >= 3 && !t.chars().all(|c| c.is_ascii_digit() || c == '/' || c == '-' || c == ':') {
-            title = truncate_preview(t, 44);
+        if t.chars().count() >= 3 && !is_pure_date_or_time_line(t) {
+            if fallback_title.is_empty() {
+                fallback_title = truncate_preview(t, 44);
+            }
+            let lower_line = t.to_ascii_lowercase();
+            let is_url_only = lower_line.starts_with("http://")
+                || lower_line.starts_with("https://")
+                || lower_line.starts_with("www.");
+            if title.is_empty() && !is_url_only {
+                title = truncate_preview(t, 44);
+            }
+        }
+    }
+    if title.is_empty() {
+        title = fallback_title;
+    }
+    if location.is_empty() {
+        if let Some(addr) = extract_address(text) {
+            location = addr;
         }
     }
     if title.is_empty() {
@@ -389,14 +1177,13 @@ fn extract_schedule(text: &str) -> Option<ParsedSchedule> {
         year,
         month,
         day,
+        has_time,
         start_hour,
         start_min,
+        end_hour,
+        end_min,
         location,
     })
-}
-
-fn format_ics_dt(year: i32, month: u32, day: u32, hour: u32, min: u32) -> String {
-    format!("{year:04}{month:02}{day:02}T{hour:02}{min:02}00")
 }
 
 #[derive(Debug, Clone)]
@@ -682,20 +1469,42 @@ pub fn classify_context_from_text(
     blocks: &[LocalOcrBlock],
     visual_richness: f64,
 ) -> SelectionContextResponse {
-    let trimmed = text.trim();
+    let normalized = normalize_ocr_text(text);
+    let trimmed = normalized.trim();
     let snippet = truncate_preview(trimmed, 80);
 
     // 1. Check Calendar / Schedule Event
     if let Some(sched) = extract_schedule(trimmed) {
-        let start_iso = format_ics_dt(
-            sched.year,
-            sched.month,
-            sched.day,
-            sched.start_hour,
-            sched.start_min,
-        );
-        let end_hour = (sched.start_hour + 1).min(23);
-        let end_iso = format_ics_dt(sched.year, sched.month, sched.day, end_hour, sched.start_min);
+        let (start_iso, end_iso, entity_preview, gcal_subtitle) = if sched.has_time {
+            let s_iso = format_ics_dt(
+                sched.year,
+                sched.month,
+                sched.day,
+                sched.start_hour,
+                sched.start_min,
+            );
+            let e_iso = format_ics_dt(
+                sched.year,
+                sched.month,
+                sched.day,
+                sched.end_hour,
+                sched.end_min,
+            );
+            let preview = format!(
+                "{:04}/{:02}/{:02} {:02}:{:02} · {}",
+                sched.year, sched.month, sched.day, sched.start_hour, sched.start_min, sched.title
+            );
+            (s_iso, e_iso, preview, "自動填入時間與標題".to_string())
+        } else {
+            let (ny, nm, nd) = next_day_ymd(sched.year, sched.month, sched.day);
+            let s_iso = format_ics_date(sched.year, sched.month, sched.day);
+            let e_iso = format_ics_date(ny, nm, nd);
+            let preview = format!(
+                "{:04}/{:02}/{:02}（全天） · {}",
+                sched.year, sched.month, sched.day, sched.title
+            );
+            (s_iso, e_iso, preview, "自動填入日期（全天）與標題".to_string())
+        };
 
         let gcal_url = format!(
             "https://calendar.google.com/calendar/render?action=TEMPLATE&text={}&dates={}/{}&details={}&location={}",
@@ -707,50 +1516,64 @@ pub fn classify_context_from_text(
         );
         let ics_json = serde_json::to_string(&IcsEventPayload {
             title: sched.title.clone(),
-            start_iso: start_iso.clone(),
+            start_iso,
             end_iso,
             location: sched.location.clone(),
             description: trimmed.to_string(),
         })
         .unwrap_or_default();
 
+        let mut suggestions = vec![
+            SmartSuggestion {
+                id: "gcal".to_string(),
+                label: "加入 Google 日曆".to_string(),
+                subtitle: Some(gcal_subtitle),
+                icon: "calendar".to_string(),
+                accent: "sky".to_string(),
+                action_type: "open_url".to_string(),
+                payload: gcal_url,
+            },
+            SmartSuggestion {
+                id: "ics".to_string(),
+                label: "匯出 .ics 行事曆".to_string(),
+                subtitle: Some("開啟本機行事曆".to_string()),
+                icon: "ics".to_string(),
+                accent: "emerald".to_string(),
+                action_type: "export_ics".to_string(),
+                payload: ics_json,
+            },
+            SmartSuggestion {
+                id: "ai-sched".to_string(),
+                label: "AI 整理行程重點".to_string(),
+                subtitle: None,
+                icon: "sparkles".to_string(),
+                accent: "purple".to_string(),
+                action_type: "ask_ai".to_string(),
+                payload: "請幫我從這張截圖萃取出完整的活動時間、地點、截止期限與待辦事項清單。".to_string(),
+            },
+        ];
+
+        if !sched.location.is_empty() && extract_address(&sched.location).is_some() {
+            suggestions.push(SmartSuggestion {
+                id: "maps-nav".to_string(),
+                label: "Google Maps 導航".to_string(),
+                subtitle: Some(sched.location.clone()),
+                icon: "map".to_string(),
+                accent: "amber".to_string(),
+                action_type: "open_url".to_string(),
+                payload: format!(
+                    "https://www.google.com/maps/search/?api=1&query={}",
+                    percent_encode(&sched.location)
+                ),
+            });
+        }
+
         return SelectionContextResponse {
             category_id: "schedule".to_string(),
             category_label: "日程活動".to_string(),
-            entity_preview: Some(format!(
-                "{:04}/{:02}/{:02} {:02}:{:02} · {}",
-                sched.year, sched.month, sched.day, sched.start_hour, sched.start_min, sched.title
-            )),
+            entity_preview: Some(entity_preview),
             ocr_snippet: snippet,
-            suggestions: vec![
-                SmartSuggestion {
-                    id: "gcal".to_string(),
-                    label: "加入 Google 日曆".to_string(),
-                    subtitle: Some("自動填入時間與標題".to_string()),
-                    icon: "calendar".to_string(),
-                    accent: "sky".to_string(),
-                    action_type: "open_url".to_string(),
-                    payload: gcal_url,
-                },
-                SmartSuggestion {
-                    id: "ics".to_string(),
-                    label: "匯出 .ics 行事曆".to_string(),
-                    subtitle: Some("開啟本機行事曆".to_string()),
-                    icon: "ics".to_string(),
-                    accent: "emerald".to_string(),
-                    action_type: "export_ics".to_string(),
-                    payload: ics_json,
-                },
-                SmartSuggestion {
-                    id: "ai-sched".to_string(),
-                    label: "AI 整理行程重點".to_string(),
-                    subtitle: None,
-                    icon: "sparkles".to_string(),
-                    accent: "purple".to_string(),
-                    action_type: "ask_ai".to_string(),
-                    payload: "請幫我從這張截圖萃取出完整的活動時間、地點、截止期限與待辦事項清單。".to_string(),
-                },
-            ],
+            suggestions,
         };
     }
 
@@ -1251,7 +2074,13 @@ fn sanitize_ics_dt(raw: &str) -> Result<String, String> {
         .chars()
         .filter(|c| c.is_ascii_alphanumeric())
         .collect();
-    if clean.len() == 15 && clean.as_bytes()[8] == b'T' {
+    if clean.len() == 15
+        && clean.as_bytes()[8] == b'T'
+        && clean[..8].bytes().all(|b| b.is_ascii_digit())
+        && clean[9..].bytes().all(|b| b.is_ascii_digit())
+    {
+        Ok(clean)
+    } else if clean.len() == 8 && clean.bytes().all(|b| b.is_ascii_digit()) {
         Ok(clean)
     } else {
         Err("無效的行事曆時間格式".to_string())
@@ -1274,8 +2103,16 @@ pub fn export_and_open_ics_file(app: &AppHandle, json_payload: &str) -> Result<S
     let file_path = dir.join(format!("event_{ts}.ics"));
     let uid = format!("{ts}@circle-to-gemini.local");
 
+    let dt_block = if dt_start.len() == 8 && dt_end.len() == 8 {
+        format!(
+            "DTSTAMP:{dt_start}T000000Z\r\nDTSTART;VALUE=DATE:{dt_start}\r\nDTEND;VALUE=DATE:{dt_end}\r\n"
+        )
+    } else {
+        format!("DTSTAMP:{dt_start}\r\nDTSTART:{dt_start}\r\nDTEND:{dt_end}\r\n")
+    };
+
     let ics_content = format!(
-        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Circle to Gemini//Smart Schedule//ZH\r\nBEGIN:VEVENT\r\nUID:{uid}\r\nDTSTAMP:{dt_start}\r\nDTSTART:{dt_start}\r\nDTEND:{dt_end}\r\nSUMMARY:{}\r\nLOCATION:{}\r\nDESCRIPTION:{}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Circle to Gemini//Smart Schedule//ZH\r\nBEGIN:VEVENT\r\nUID:{uid}\r\n{dt_block}SUMMARY:{}\r\nLOCATION:{}\r\nDESCRIPTION:{}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
         escape_ics_text(&ev.title),
         escape_ics_text(&ev.location),
         escape_ics_text(&ev.description)
@@ -1373,5 +2210,139 @@ mod tests {
             escape_ics_text("Room A, B; C\nLine\\2"),
             "Room A\\, B\\; C\\nLine\\\\2"
         );
+    }
+
+    #[test]
+    fn normalizes_winrt_ocr_spaced_cjk_dates() {
+        let (cur_y, _, _) = current_local_ymd();
+        let txt1 = "2026 年 12 月 5 日 下 午 2 : 30\n專 題 咪 挺";
+        let res1 = classify_context_from_text(txt1, &[], 5.0);
+        assert_eq!(res1.category_id, "schedule");
+        let ics1: IcsEventPayload = serde_json::from_str(
+            &res1.suggestions.iter().find(|s| s.id == "ics").unwrap().payload,
+        )
+        .unwrap();
+        assert_eq!(ics1.start_iso, "20261205T143000");
+        assert_eq!(ics1.title, "專題咪挺");
+
+        let txt2 = "12 月 8 日 繳 交 電 子 學 作 業";
+        let res2 = classify_context_from_text(txt2, &[], 5.0);
+        assert_eq!(res2.category_id, "schedule");
+        let ics2: IcsEventPayload = serde_json::from_str(
+            &res2.suggestions.iter().find(|s| s.id == "ics").unwrap().payload,
+        )
+        .unwrap();
+        assert_eq!(ics2.start_iso, format!("{cur_y:04}1208"));
+        assert_eq!(ics2.end_iso, format!("{cur_y:04}1209"));
+    }
+
+    #[test]
+    fn detects_plain_mm_dd_dates_without_strict_keywords() {
+        let res1 = classify_context_from_text("12/18 期末考", &[], 5.0);
+        assert_eq!(res1.category_id, "schedule");
+
+        let res2 = classify_context_from_text("12/05 (六) 系烤", &[], 5.0);
+        assert_eq!(res2.category_id, "schedule");
+    }
+
+    #[test]
+    fn detects_dot_and_roc_dates_with_time_ranges() {
+        let res_dot = classify_context_from_text("2026.12.20 專題發表", &[], 5.0);
+        assert_eq!(res_dot.category_id, "schedule");
+        let ics_dot: IcsEventPayload = serde_json::from_str(
+            &res_dot.suggestions.iter().find(|s| s.id == "ics").unwrap().payload,
+        )
+        .unwrap();
+        assert_eq!(ics_dot.start_iso, "20261220");
+        assert_eq!(ics_dot.end_iso, "20261221");
+
+        let res_roc = classify_context_from_text(
+            "民國 115 年 12 月 12 日 10:00-12:00 系統設計課",
+            &[],
+            5.0,
+        );
+        assert_eq!(res_roc.category_id, "schedule");
+        let ics_roc: IcsEventPayload = serde_json::from_str(
+            &res_roc.suggestions.iter().find(|s| s.id == "ics").unwrap().payload,
+        )
+        .unwrap();
+        assert_eq!(ics_roc.start_iso, "20261212T100000");
+        assert_eq!(ics_roc.end_iso, "20261212T120000");
+
+        let res_roc_slash = classify_context_from_text("115/12/05 選課截止", &[], 5.0);
+        assert_eq!(res_roc_slash.category_id, "schedule");
+        let ics_roc_slash: IcsEventPayload = serde_json::from_str(
+            &res_roc_slash
+                .suggestions
+                .iter()
+                .find(|s| s.id == "ics")
+                .unwrap()
+                .payload,
+        )
+        .unwrap();
+        assert_eq!(ics_roc_slash.start_iso, "20261205");
+    }
+
+    #[test]
+    fn detects_english_month_dates() {
+        let (cur_y, _, _) = current_local_ymd();
+        let res1 = classify_context_from_text("Dec 15, 2026 3:00 PM Project Demo", &[], 5.0);
+        assert_eq!(res1.category_id, "schedule");
+        let ics1: IcsEventPayload = serde_json::from_str(
+            &res1.suggestions.iter().find(|s| s.id == "ics").unwrap().payload,
+        )
+        .unwrap();
+        assert_eq!(ics1.start_iso, "20261215T150000");
+
+        let res2 = classify_context_from_text("Deadline: 20 Nov", &[], 5.0);
+        assert_eq!(res2.category_id, "schedule");
+        let ics2: IcsEventPayload = serde_json::from_str(
+            &res2.suggestions.iter().find(|s| s.id == "ics").unwrap().payload,
+        )
+        .unwrap();
+        assert_eq!(ics2.start_iso, format!("{cur_y:04}1120"));
+    }
+
+    #[test]
+    fn url_colon_does_not_break_time_extraction() {
+        let txt = "https://nycu.edu.tw\n2026/12/10 14:00 說明會";
+        let res = classify_context_from_text(txt, &[], 5.0);
+        assert_eq!(res.category_id, "schedule");
+        let ics: IcsEventPayload = serde_json::from_str(
+            &res.suggestions.iter().find(|s| s.id == "ics").unwrap().payload,
+        )
+        .unwrap();
+        assert_eq!(ics.start_iso, "20261210T140000");
+    }
+
+    #[test]
+    fn handles_all_day_year_rollover_and_ics_validation() {
+        let res = classify_context_from_text("2026/12/31 跨年煙火", &[], 5.0);
+        assert_eq!(res.category_id, "schedule");
+        let ics: IcsEventPayload = serde_json::from_str(
+            &res.suggestions.iter().find(|s| s.id == "ics").unwrap().payload,
+        )
+        .unwrap();
+        assert_eq!(ics.start_iso, "20261231");
+        assert_eq!(ics.end_iso, "20270101");
+        assert!(sanitize_ics_dt("20261231").is_ok());
+        assert!(sanitize_ics_dt("20261231T235900").is_ok());
+    }
+
+    #[test]
+    fn rejects_versions_decimals_ips_prices_and_scores_as_dates() {
+        for sample in [
+            "v2.5 release notes",
+            "pi = 3.14",
+            "IP: 192.168.1.1",
+            "NT$ 12.20 飲料",
+            "得分 10/10",
+        ] {
+            let res = classify_context_from_text(sample, &[], 5.0);
+            assert_ne!(
+                res.category_id, "schedule",
+                "Expected '{sample}' not to classify as schedule"
+            );
+        }
     }
 }
